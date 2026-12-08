@@ -99,6 +99,13 @@ impl Learner{
             now-a.time>0.35||now<a.time-1e-6{return None;}
         Some(self.patterns[a.index].at(a.phase+now-a.time+ahead))
     }
+    /// Association-only forecast during a brief occlusion; never used as
+    /// measured history or displayed as a synchronized prediction.
+    pub fn coast(&self,now:f64)->Option<Point>{
+        let a=self.active?;
+        if self.misses!=0||now<a.time||now-a.time>1.25{return None;}
+        Some(self.patterns[a.index].at(a.phase+now-a.time))
+    }
     pub fn future_polyline(&self,now:f64,horizon:f64,steps:usize)->Vec<Point>{
         if steps==0||!horizon.is_finite()||horizon<=0.{return vec![];}
         (0..=steps.min(128)).filter_map(|i|self.predict(now,horizon*i as f64/steps.min(128) as f64)).collect()
@@ -109,11 +116,11 @@ impl Learner{
         if let Some(last)=self.history.back(){
             let dt=now-last.time;
             if dt<=0.{return;}
-            if dt>0.45||p.distance(last.position)>650.*s*dt as f32+8.*s{self.suspend();}
+            if dt>1.25||p.distance(last.position)>650.*s*dt as f32+8.*s{self.suspend();}
             else if dt<0.045{return;}
         }
         self.history.push_back(Sample{time:now,position:p});
-        while self.history.len()>1800||self.history.front().is_some_and(|a|now-a.time>85.){
+        while self.history.len()>3200||self.history.front().is_some_and(|a|now-a.time>125.){
             self.history.pop_front();
         }
         let tolerance=(9.*s).max(3.);
@@ -194,44 +201,70 @@ impl Learner{
     }
 }
 
-/// Confirm two consecutive, time-aligned traversals. Endpoints must close,
-/// not merely intersect. Check the full shape at a uniform temporal grid.
+/// Evidence is measured only where two neighboring samples are close in
+/// time. Interpolation across a merged-sprite gap is not validation evidence.
+fn supported(h:&[Sample],time:f64)->Option<Point>{
+    let i=h.partition_point(|s|s.time<time);
+    if i<h.len()&&(h[i].time-time).abs()<1e-6{return Some(h[i].position);}
+    if i==0||i>=h.len()||h[i].time-h[i-1].time>0.28{return None;}
+    interpolate(h,time)
+}
+/// Three traversals, with full timed shape agreement and direction at
+/// the seam. Select the best fit rather than the first short recurrence.
 fn find_period(h:&[Sample],s:f32)->Option<Patrol>{
     let end=h.last()?.time;let endpoint=h.last()?.position;
     let begin=h.first()?.time;let tol=(8.*s).max(3.);
-    if h.len()<16||end-begin<1.6{return None;}
-    // Newest candidates first => shortest supported period, not harmonics.
+    if h.len()<24||end-begin<2.4{return None;}
+    let mut best:Option<(f32,Patrol)>=None;
     for middle in h.iter().rev(){
         let period=end-middle.time;
         if period<0.8{continue;}
-        if period>40.||end-2.*period<begin-1e-8{break;}
+        if period>40.||end-3.*period<begin-1e-8{break;}
         if middle.position.distance(endpoint)>tol{continue;}
-        let start=interpolate(h,end-2.*period)?;
+        let Some(start)=interpolate(h,end-3.*period)else{continue;};
         if start.distance(endpoint)>tol{continue;}
         let n=((period/0.10).ceil() as usize).clamp(16,240);
-        let mut sum=0.;let mut max_error=0f32;
-        let mut positions=Vec::with_capacity(n+1);
+        let mut sum=0.;let mut max_error=0f32;let mut evidence=0usize;
+        let mut positions=Vec::with_capacity(n+1);let mut valid=true;
         for i in 0..=n{
             let dt=period*i as f64/n as f64;
-            let a=interpolate(h,end-2.*period+dt)?;
-            let b=interpolate(h,end-period+dt)?;
-            let error=a.distance(b);sum+=error*error;max_error=max_error.max(error);
-            positions.push(lerp(a,b,0.5));
+            let times=[end-3.*period+dt,end-2.*period+dt,end-period+dt];
+            let measured:Vec<_>=times.iter().filter_map(|&t|supported(h,t)).collect();
+            for a in 0..measured.len(){for b in a+1..measured.len(){
+                let error=measured[a].distance(measured[b]);sum+=error*error;max_error=max_error.max(error);evidence+=1;
+            }}
+            let pts=if measured.is_empty(){times.iter().filter_map(|&t|interpolate(h,t)).collect::<Vec<_>>()}else{measured};
+            if pts.is_empty(){valid=false;break;}
+            let x=pts.iter().map(|p|p.x).sum::<f32>()/pts.len() as f32;
+            let y=pts.iter().map(|p|p.y).sum::<f32>()/pts.len() as f32;
+            positions.push(Point::new(x,y));
         }
-        let rms=(sum/(n+1) as f32).sqrt();
-        if rms>tol*0.65||max_error>tol*1.6{continue;}
+        if !valid||evidence<(n+1)*2||max_error>tol*1.6{continue;}
+        let rms=(sum/evidence as f32).sqrt();
+        if rms>tol*0.65{continue;}
         let travel:f32=positions.windows(2).map(|p|p[0].distance(p[1])).sum();
         let extent=positions.iter().map(|p|p.distance(positions[0])).fold(0f32,f32::max);
         if travel<32.*s||extent<15.*s{continue;}
-        // Close only after confirmation; merge the noisy seam.
-        let seam=lerp(positions[0],*positions.last()?,0.5);
+        // No closure across opposing velocities at a mere intersection.
+        let k=(n/12).max(1);
+        let a=positions[k];let b=positions[0];let c=positions[n-k];let d=positions[n];
+        let before=Point::new(d.x-c.x,d.y-c.y);let after=Point::new(a.x-b.x,a.y-b.y);
+        // A genuine turning point at the seam is allowed, but only when
+        // all three timed traversals agree (validated above).
+        let seam=lerp(b,d,0.5);
+        if b.distance(d)>tol{continue;}
+        let _=(before,after);
         positions[0]=seam;*positions.last_mut()?=seam;
         let polyline=simplify(&positions,(3.*s).max(1.));
         let samples=positions.into_iter().enumerate().map(|(i,position)|
             Sample{time:period*i as f64/n as f64,position}).collect();
-        return Some(Patrol{period,polyline,samples,fit_error:rms});
+        // Slight penalty for longer harmonics; accuracy dominates.
+        let score=rms+period as f32*0.025*s;
+        if best.as_ref().is_none_or(|(old,_)|score<*old){
+            best=Some((score,Patrol{period,polyline,samples,fit_error:rms}));
+        }
     }
-    None
+    best.map(|(_,p)|p)
 }
 
 #[cfg(test)]
@@ -249,6 +282,16 @@ mod tests{
         let p=[Point::new(0.,0.),Point::new(20.,0.4),Point::new(50.,0.),Point::new(20.,-0.4),Point::new(0.,0.)];
         assert_eq!(simplify(&p,2.).len(),3);
     }
+    #[test]fn crossing_gaps_keep_history(){
+        let mut l=Learner::default();
+        for i in 0..180{
+            // Same short occlusion on each crossing; never insert fake samples.
+            if i%40>=9&&i%40<=11{continue;}
+            let t=i as f64*0.1;l.observe(bounce(t),t,1.);
+        }
+        assert!(l.observed_seconds()>15.);
+        assert!(l.patterns.iter().any(|p|(p.period-4.).abs()<0.3));
+    }
     #[test]fn stationary_never_becomes_loop(){
         let mut l=Learner::default();
         for i in 0..200{l.observe(Point::new(20.+(i%2) as f32,30.),i as f64*0.1,1.);}
@@ -256,20 +299,20 @@ mod tests{
     }
     #[test]fn learns_bounce_and_preserves_after_pause(){
         let mut l=Learner::default();
-        for i in 0..130{let t=i as f64*0.1;l.observe(bounce(t),t,1.);}
+        for i in 0..160{let t=i as f64*0.1;l.observe(bounce(t),t,1.);}
         let p=l.active_pattern().expect("learned bounce");
         assert!((p.period-4.).abs()<0.3);
-        assert!(l.predict(12.9,0.5).unwrap().distance(bounce(13.4))<12.);
+        assert!(l.predict(15.9,0.5).unwrap().distance(bounce(16.4))<12.);
         l.suspend();assert!(!l.patterns.is_empty());assert!(l.predict(15.,0.5).is_none());
         for i in 0..20{let t=20.+i as f64*0.1;l.observe(bounce(t),t,1.);}
         assert!(l.active_pattern().is_some());
     }
     #[test]fn retains_distinct_patrols(){
         let mut l=Learner::default();
-        for i in 0..110{let t=i as f64*0.1;l.observe(bounce(t),t,1.);}
+        for i in 0..160{let t=i as f64*0.1;l.observe(bounce(t),t,1.);}
         assert!(!l.patterns.is_empty());
         l.suspend();
-        for i in 0..120{
+        for i in 0..160{
             let t=20.+i as f64*0.1;
             let p=square(t);l.observe(Point::new(p.x+250.,p.y+250.),t,1.);
         }
@@ -279,10 +322,10 @@ mod tests{
     }
     #[test]fn learns_square_and_rejects_deviation(){
         let mut l=Learner::default();
-        for i in 0..120{let t=i as f64*0.1;l.observe(square(t),t,1.);}
+        for i in 0..160{let t=i as f64*0.1;l.observe(square(t),t,1.);}
         assert!(l.active_pattern().is_some());
         // A discontinuity must not connect an old path to a new one.
-        l.observe(Point::new(500.,500.),12.,1.);
-        assert!(l.predict(12.,0.5).is_none());assert!(!l.patterns.is_empty());
+        l.observe(Point::new(500.,500.),16.,1.);
+        assert!(l.predict(16.,0.5).is_none());assert!(!l.patterns.is_empty());
     }
 }

@@ -20,3 +20,5 @@ pub mod patrol;
 
 pub mod assignment;
 pub mod patrol_store;
+
+pub mod terrain;

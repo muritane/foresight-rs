@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.6.0 — overlap-aware patrol learning and terrain
+
+The level retains the calibrated number of drone IDs. The HUD separates fixed inventory, raw detected blobs, confidently matched drones, temporarily coasting drones and unknown drones. A pair of overlapping sprites can produce one blob: when two predicted centers are close and only one nearby component is detected, that component is not fed into either history. Short gaps (up to 1.25 s) keep the last association velocity and history. Gray circles show provisional positions, not observed objects. Hungarian matching uses predicted positions and a soft velocity dot-product penalty against premature reversal. Actual reversals remain possible; no drone-drone collision constraint is imposed. Longer gaps suspend phase/history but retain IDs and confirmed routes.
+
+Patrol confirmation now needs three timed traversals, sufficient actual observation coverage, and a best-fit period rather than the first short recurrence. Interpolated gaps are not validation evidence. History is capped at 125 s and 3,200 samples. Previously saved short false loops are not automatically trusted: v0.6 uses a new `foresight-patrols-v2.json` cache, leaving the v0.5 file untouched. Relearn the level once. F11 resets live calibration and restores v0.6 models if matched.
+
+F1 toggles the terrain overlay: green = potential floor surface, purple = other solid/free boundary. The screenshot-specific gray palette is accumulated across clean frames; unknown pixels (sprites, UI, ambiguous colors) are not solid. This is a sampled visual mask, not an exact level mesh; outside the game viewport can resemble free space. Orange forecasts stop before detected solid cells, but terrain is not used as a hard drone identity constraint. Physical player routing still requires an accurate collision map and movement model. No exact turning acceleration or collision radius is inferred.
+
 ## v0.5.0 — persistent patrols and simultaneous association
 
 Confirmed timed patrols are automatically saved to `foresight-patrols.json` in the working directory. The cache matches levels using client dimensions, scale, drone count and a one-to-one comparison of static landmark kinds/positions (including gold); it is an approximate visual signature, not a true game level ID. Calibrate on a fresh level with all gold present. Same resolution/scale is required. F11 recalibrates and reloads a uniquely matching cache; it no longer deletes saved patrols. To forget all learned levels, close Foresight and rename/delete the JSON file. Invalid/unreadable caches disable writes rather than overwriting them.

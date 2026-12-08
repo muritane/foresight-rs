@@ -23,15 +23,31 @@ pub struct StaticObject {
 pub struct Drone {
     pub id:usize,pub position:Point,pub initial:Point,pub velocity:Point,
     pub visible:bool,pub samples:VecDeque<(f64,Point)>,
+    pub last_seen:Option<f64>,pub occluded:bool,pub association_velocity:Point,
     pub observed_min:Point,pub observed_max:Point,
     pub patrol:Learner,
 }
 impl Drone {
     pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
-        visible:true,samples:VecDeque::new(),observed_min:p,observed_max:p,patrol:Learner::default()}}
-    fn stop(&mut self){self.velocity=Point::default();self.samples.clear();self.patrol.suspend();}
+        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),observed_min:p,observed_max:p,patrol:Learner::default()}}
+    fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;}
     fn observe(&mut self,p:Point,now:f64,s:f32,running:bool){
-        self.visible=true;
+        self.visible=true;self.occluded=false;
+        if running {
+            if let Some(t)=self.last_seen{
+                let dt=(now-t) as f32;
+                if dt>0. && dt<=1.25 {
+                    let v=Point::new((p.x-self.position.x)/dt,(p.y-self.position.y)/dt);
+                    if v.distance(Point::default())<=650.*s{
+                        // Recent displacement gives association direction even
+                        // when the longer-window display velocity is near zero.
+                        let a=if dt>0.25{0.25}else{0.65};
+                        self.association_velocity=Point::new(self.association_velocity.x*(1.-a)+v.x*a,self.association_velocity.y*(1.-a)+v.y*a);
+                    }
+                }
+            }
+            self.last_seen=Some(now);
+        }
         // Center is the bounding box midpoint, not color centroid (eye motion).
         if self.position.distance(p)>1.25*s { self.position=p; }
         if !running {self.stop();return;}
@@ -59,6 +75,19 @@ impl Drone {
         if recent.x*dx+recent.y*dy<=0.{return;}
         self.velocity=Point::new(vx,vy);
     }
+    pub fn association_position(&self,now:f64)->Point{
+        if let Some(p)=self.patrol.coast(now){return p;}
+        let dt=self.last_seen.map_or(0.,|t|(now-t).clamp(0.,1.25)) as f32;
+        Point::new(self.position.x+self.association_velocity.x*dt,self.position.y+self.association_velocity.y*dt)
+    }
+    pub fn coasting(&self,now:f64)->bool{
+        self.last_seen.is_some_and(|t|now>=t&&now-t<=1.25)
+    }
+    fn miss(&mut self,now:f64,running:bool){
+        self.visible=false;
+        if running&&self.coasting(now){self.occluded=true;}
+        else{self.stop();}
+    }
     pub fn predicted(&self,horizon:f32)->Option<Point>{
         if !self.visible||self.samples.len()<4||self.velocity.distance(Point::default())<1.{return None;}
         Some(Point::new(self.position.x+self.velocity.x*horizon,self.position.y+self.velocity.y*horizon))
@@ -69,11 +98,11 @@ pub struct Level {
     pub epoch:u64,pub phase:Phase,pub statics:Vec<StaticObject>,pub drones:Vec<Drone>,
     pub ninja:Option<Point>,pub spawn:Option<Point>,
     previous_counts:Option<[usize;5]>,stable:u8,absent_dialog:u8,
-    last_time:Option<f64>,pub locked:bool,
+    last_time:Option<f64>,pub locked:bool,pub raw_drone_count:usize,
 }
 impl Default for Level {
     fn default()->Self{Self{epoch:1,phase:Phase::Calibrating,statics:vec![],drones:vec![],
-        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false}}
+        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0}}
 }
 fn points(ds:&[Detection])->Vec<Point>{
     let mut p:Vec<_>=ds.iter().map(ninja::center).collect();
@@ -92,6 +121,7 @@ impl Level {
         let dt=self.last_time.map_or(0.0,|t|now-t);
         if dt>0.7||dt<0.0 {self.suspend();}
         self.last_time=Some(now);
+        self.raw_drone_count=scene.drones.len();
         let counts=[scene.gold.len(),scene.mines.len(),scene.doors.len(),scene.switches.len(),scene.drones.len()];
         if !self.locked{
             if counts.iter().sum::<usize>()==0{self.stable=0;self.previous_counts=None;return;}
@@ -147,29 +177,42 @@ impl Level {
                 if o.missing>=5{o.collected=true;}
             }
         }
-        // Global assignment with unmatched hypotheses. A learned path is a
-        // spatial prior, not a hard constraint on changed motion.
+        // Fixed number of identities. Merged components are not evidence
+        // of a reversal, collision or disappearance.
         let obs=points(&scene.drones);
-        let costs:Vec<Vec<f64>>=self.drones.iter().map(|d|{
-            let continuous=running&&d.visible&&!d.samples.is_empty();
-            let forecast=if continuous{
-                d.patrol.predict(now,0.).or_else(||d.predicted(dt.clamp(0.,0.2) as f32))
-            }else{None};
-            let gate=if continuous{(40.+500.*dt.clamp(0.,0.15) as f32)*s}else{100.*s};
-            obs.iter().map(|&p|{
+        let predicted:Vec<_>=self.drones.iter().map(|d|d.association_position(now)).collect();
+        let mut shared=vec![false;obs.len()];
+        if running&&obs.len()<self.drones.len(){
+            for i in 0..self.drones.len(){for j in i+1..self.drones.len(){
+                if !self.drones[i].coasting(now)||!self.drones[j].coasting(now)
+                    ||predicted[i].distance(predicted[j])>40.*s{continue;}
+                let near:Vec<_>=obs.iter().enumerate().filter(|(_,p)|
+                    p.distance(predicted[i])<30.*s||p.distance(predicted[j])<30.*s).map(|(k,_)|k).collect();
+                if near.len()==1{shared[near[0]]=true;}
+            }}
+        }
+        let costs:Vec<Vec<f64>>=self.drones.iter().enumerate().map(|(i,d)|{
+            let continuous=running&&d.coasting(now);
+            let elapsed=d.last_seen.map_or(0.,|t|(now-t).clamp(0.,1.25)) as f32;
+            let gate=if continuous{(32.+160.*elapsed.min(0.6))*s}else{100.*s};
+            obs.iter().enumerate().map(|(j,&p)|{
+                if shared[j]{return f64::INFINITY;}
                 let local=d.position.distance(p);
                 let route=d.patrol.route_distance(p);
                 let c=if continuous{
-                    let error=forecast.unwrap_or(d.position).distance(p);
+                    let error=predicted[i].distance(p);
                     if error>gate&&local>gate{return f64::INFINITY;}
-                    // Keep the live trajectory dominant so novel extensions
-                    // can be learned instead of rejected by the old loop.
-                    error+0.12*route.min(50.*s)
+                    let dx=p.x-d.position.x;let dy=p.y-d.position.y;
+                    let v=d.association_velocity;let speed=v.distance(Point::default());let travel=dx.hypot(dy);
+                    // Dot-product penalty discourages ID swapping/reversal at
+                    // crossings. Soft, so true observed turns remain possible.
+                    let opposite=if speed>12.*s&&travel>4.*s{
+                        let cosine=(v.x*dx+v.y*dy)/(speed*travel);
+                        if cosine<0.{(-cosine)*12.*s}else{0.}
+                    }else{0.};
+                    error+opposite+0.08*route.min(50.*s)
                 }else if route.is_finite(){
                     if route>30.*s&&local>gate{return f64::INFINITY;}
-                    // After death/occlusion prefer known route geometry.
-                    // Initial anchors are only a weak tie breaker: calibration
-                    // can occur partway through a level.
                     route+0.12*d.initial.distance(p).min(100.*s)+0.05*local.min(100.*s)
                 }else{
                     if local>gate{return f64::INFINITY;}
@@ -181,7 +224,7 @@ impl Level {
         let assignment=assign(&costs,110.,2.0);
         for (d,j) in self.drones.iter_mut().zip(assignment){
             if let Some(j)=j{d.observe(obs[j],now,s,running);}
-            else{d.visible=false;d.stop();}
+            else{d.miss(now,running);}
         }
     }
     pub fn count(&self,k:Kind)->usize{self.statics.iter().filter(|o|o.kind==k&&!o.collected).count()}
@@ -197,6 +240,25 @@ mod tests{
     use super::*;
     use crate::ninja::Bounds;
     fn d(x:usize,y:usize)->Detection{Detection{center:Point::new(x as f32,y as f32),area:100,min:(x,y),max:(x,y)}}
+    #[test]fn overlapping_drones_keep_identity_and_history(){
+        let mut l=Level::default();
+        let mut s=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],..Scene::default()};
+        for i in 0..3{l.update(&s,i as f64*0.1,1.);}
+        for i in 3..8{
+            let x=(i-2)*6;s.drones=vec![d(20+x,100),d(100-x,100)];
+            l.update(&s,i as f64*0.1,1.);
+        }
+        let ids:Vec<_>=l.drones.iter().map(|d|d.id).collect();
+        let count=l.drones[0].patrol.sample_count();
+        s.drones=vec![d(60,100)];l.update(&s,0.8,1.);
+        assert_eq!(l.drones.len(),2);assert_eq!(l.raw_drone_count,1);
+        assert!(l.drones.iter().all(|d|d.occluded&&!d.visible));
+        assert_eq!(l.drones[0].patrol.sample_count(),count);
+        s.drones=vec![d(48,100),d(72,100)];l.update(&s,0.9,1.);
+        assert_eq!(l.drones.iter().map(|d|d.id).collect::<Vec<_>>(),ids);
+        assert!(l.drones[0].position.x>l.drones[1].position.x);
+        assert!(l.drones[0].patrol.sample_count()>count);
+    }
     #[test]fn keeps_static_ids_and_suppresses_paused_motion(){
         let mut l=Level::default();let mut s=Scene{gold:vec![d(20,40)],mines:vec![d(90,40)],
             drones:vec![d(50,50)],dialog:Some(Bounds{x:1,y:1,w:1,h:1}),..Scene::default()};

@@ -350,6 +350,67 @@ fn draw_player_box(dc:HDC,n:&foresight_rs::player_plan::Node,physics:foresight_r
     if n.state.wall!=0{let x=p.x+n.state.wall as f32*(hw+2.);line(dc,Point::new(x,p.y-hh),Point::new(x,p.y+hh),WHITE,3);}
 }
 
+struct SavedSolution{
+    route:foresight_rs::player_plan::Solution,
+    epoch:u64,attempt:u64,restart_based:bool,
+    source_completion:(usize,usize),
+}
+fn draw_solution(dc:HDC,solution:&foresight_rs::player_plan::Solution,time:Option<f64>,live:bool,observed:Option<Point>,keys:&Bindings){
+    use foresight_rs::player_plan::Risk;
+    let color=|r|match r{Risk::Clear=>0x0052d860,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
+    let route_color=color(solution.risk());
+    // Each edge uses its cumulative evidence; dark backing keeps the line
+    // distinguishable over bright terrain and other game sprites.
+    for (risk,points) in &solution.traces{for pair in points.windows(2){
+        line(dc,pair[0],pair[1],0x00282828,5);
+        line(dc,pair[0],pair[1],color(*risk),3);
+    }}
+    let dt=foresight_rs::player_plan::DT;
+    let stride=if solution.duration()>30.{50}else if solution.duration()>12.{20}else{10};
+    for (i,n) in solution.nodes.iter().enumerate().step_by(stride){
+        let p=n.state.p;ring(dc,p,4.,WHITE,2);
+        label(dc,p.x as i32+5,p.y as i32-17,&format!("{:.0}s",i as f64*dt),WHITE);
+        if let Some(next)=solution.nodes.get(i+3){
+            if p.distance(next.state.p)>4.{arrow(dc,p,next.state.p,route_color);}
+        }
+    }
+    // Always label the actual state transitions, not only the detected art.
+    if let Some(n)=solution.nodes.first(){ring(dc,n.state.p,9.,WHITE,2);label(dc,n.state.p.x as i32+12,n.state.p.y as i32+9,"START",WHITE);}
+    if let Some(t)=solution.switch_time(){if let Some(n)=solution.pose(t){
+        ring(dc,n.state.p,11.,GOLD,3);
+        label(dc,n.state.p.x as i32+12,n.state.p.y as i32+12,&format!("SWITCH ~{t:.1}s"),GOLD);
+    }}
+    if let Some(n)=solution.nodes.last(){
+        ring(dc,n.state.p,12.,route_color,3);
+        label(dc,n.state.p.x as i32+14,n.state.p.y as i32-25,&format!("EXIT ~{:.1}s",solution.duration()),route_color);
+    }
+    label(dc,12,145,&format!("SOLUTION CANDIDATE | {:.1}s | {:?} | {} hide / show",solution.duration(),solution.risk(),keys.name(Action::SolutionOverlay)),route_color);
+    let context=if live{"LIVE reference - compare with observed player; no automatic inputs"}else{"Frozen route preview - modeled switch then exit"};
+    label(dc,12,164,context,WHITE);
+    if let Some(t)=time.filter(|t|t.is_finite()&&*t>=0.){
+        let selected=t.min(solution.duration());
+        if let Some(n)=solution.pose(selected){
+            draw_player_box(dc,n,solution.physics,solution.scale,route_color);
+            label(dc,n.state.p.x as i32+12,n.state.p.y as i32-32,&format!("PLANNED {:.1}s",selected),route_color);
+            if t<solution.duration(){
+                let action=solution.action_at(t).map_or("end",|a|a.name());
+                let upcoming=solution.actions().into_iter().filter(|(_,end,_)|*end>t+1e-6).take(4)
+                    .map(|(start,end,a)|format!("{:.1}-{:.1}: {}",start,end,a.name())).collect::<Vec<_>>().join(" | ");
+                label(dc,12,183,&format!("At {:.1}s: {} | {}",t,action,upcoming),WHITE);
+            }else{label(dc,12,183,"Planned finish time reached (actual game completion not verified).",WHITE);}
+            if live{if let Some(actual)=observed{
+                let error=actual.distance(n.state.p);
+                if error>12.*solution.scale{line(dc,actual,n.state.p,RED,2);}
+                label(dc,12,202,&format!("Player deviation {:.1} px{}",error,if error>12.*solution.scale{" - timing/path has diverged"}else{""}),if error>12.*solution.scale{GOLD}else{WHITE});
+            }else{label(dc,12,202,"Observed ninja unavailable; reference only.",GOLD);}}
+        }
+    }else{
+        let initial=solution.actions().into_iter().take(4).map(|(a,b,m)|format!("{a:.1}-{b:.1}: {}",m.name())).collect::<Vec<_>>().join(" | ");
+        label(dc,12,183,&format!("First actions: {initial}"),WHITE);
+    }
+    if solution.assumed_origin{label(dc,12,221,"Hypothetical origin/velocity - not synchronized guidance.",GOLD);}
+}
+
 fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool,horizon:f64,earliest:f64){
     use foresight_rs::player_plan::Risk;
     let color=|r|match r{Risk::Clear=>BLUE,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
@@ -521,7 +582,7 @@ impl Drop for InputMonitor{
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.18 | focus Flash Player, wait at restart dialog, then press JUMP.");
+    println!("Foresight N v0.19 | focus Flash Player, wait at restart dialog, then press JUMP.");
     let binding_path=std::path::Path::new("foresight-keys.json");
     let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
     let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
@@ -547,6 +608,8 @@ pub fn run()->Result<(),String>{
     let mut history=foresight_rs::timeline::History::default();
     let mut session:Option<foresight_rs::timeline::Session>=None;
     let mut player_plan:Option<foresight_rs::player_plan::Planner>=None;
+    let mut saved_solution:Option<SavedSolution>=None;
+    let mut solution_display=true;
     let mut plan_follow=true;
     let mut plan_error:Option<String>=None;
     let mut session_graph:Option<foresight_rs::spatial_graph::PatrolGraph>=None;
@@ -621,6 +684,7 @@ pub fn run()->Result<(),String>{
         if pressed(Action::PatrolGraph){graph_display=!graph_display;}
         if pressed(Action::OpportunityGrid){opportunity_display=!opportunity_display;}
         if pressed(Action::PlanDebug){model_debug=!model_debug;}
+        if pressed(Action::SolutionOverlay){solution_display=!solution_display;}
         if pressed(Action::CaptureMode){desktop_capture=!desktop_capture;level.suspend();bootstrap.interrupt();input.clear();}
         if pressed(Action::ScaleDown)||pressed(Action::ScaleUp)||pressed(Action::Recalibrate){
             if pressed(Action::ScaleDown){scale_adjust=(scale_adjust/1.15).max(0.25);}
@@ -721,12 +785,13 @@ pub fn run()->Result<(),String>{
             }
         }
         if history.reset_if_changed(level.epoch){
+            saved_solution=None;
             session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;graph_update=f64::NEG_INFINITY;
         }
         if pressed(Action::ModelReload){
             match foresight_rs::model_config::Model::resolve(root,model_key.as_deref()){
                 Ok(m)=>{if m.search.horizon_seconds!=effective.search.horizon_seconds{session=None;session_graph=None;session_terrain=None;probe=None;}
-                    effective=m;model_error=None;player_plan=None;plan_error=None;println!("Model settings reloaded: {:?}",effective);},
+                    effective=m;model_error=None;player_plan=None;saved_solution=None;plan_error=None;println!("Model settings reloaded: {:?}",effective);},
                 Err(e)=>{eprintln!("Model settings rejected: {e}");model_error=Some(e);}
             }
         }
@@ -755,10 +820,20 @@ pub fn run()->Result<(),String>{
                     if let Some(e)=&model_error{return Err(format!("Model config: {e}"));}
                     foresight_rs::player_plan::Planner::with_search(s,t,p,velocity.unwrap_or_default(),scale,effective.physics,manual||velocity.is_none(),effective.search)
                 })();
-                match result{Ok(p)=>{player_plan=Some(p);plan_follow=true;plan_error=None;s.set_offset(0.);},Err(e)=>{player_plan=None;plan_error=Some(e);}}
+                match result{Ok(p)=>{player_plan=Some(p);saved_solution=None;solution_display=true;plan_follow=true;plan_error=None;s.set_offset(0.);},Err(e)=>{player_plan=None;plan_error=Some(e);}}
             }
             if pressed(Action::PlanFollow){plan_follow=!plan_follow;}
-            if let Some(p)=&mut player_plan{p.advance_frame();if plan_follow{s.set_offset(p.latest());}}
+            if let Some(p)=&mut player_plan{
+                p.advance_frame();if plan_follow{s.set_offset(p.latest());}
+                if let Some(completion)=p.completion{
+                    if saved_solution.as_ref().is_none_or(|old|old.source_completion!=completion){
+                        if let Some(route)=p.solution(){
+                            println!("Solution candidate: {:.1}s, {:?}. {} toggles route.",route.duration(),route.risk(),bindings.name(Action::SolutionOverlay));
+                            saved_solution=Some(SavedSolution{route,epoch:level.epoch,attempt:level.restart_count,restart_based:s.restart,source_completion:completion});
+                        }
+                    }
+                }
+            }
             if pressed(Action::Probe){probe=cursor(x,y,w,h);}
             if pressed(Action::TimelineBack){plan_follow=false;s.set_offset(s.offset-0.1);}
             if pressed(Action::TimelineForward){plan_follow=false;s.set_offset(s.offset+0.1);}
@@ -787,6 +862,7 @@ pub fn run()->Result<(),String>{
         }}
         if let Some(e)=&binding_error{label(dc,12,126,&format!("Keys error: {e} (previous bindings active)"),RED);}
         if !bootstrap.ready(){
+            // No timed guidance until a verified opening is available again.
             session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;
             label(dc,12,12,bootstrap.status(),WHITE);
             label(dc,12,31,&format!("Jump key: {} | {} recalibrate | detected drones {}",bindings.name(Action::GameJump),bindings.name(Action::Recalibrate),scene.drones.len()),WHITE);
@@ -796,13 +872,20 @@ pub fn run()->Result<(),String>{
             thread::sleep(Duration::from_millis(80).saturating_sub(begin.elapsed()));continue;
         }
         if let Some(s)=&session{
-            if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
-            if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h,effective.physics);}
+            let showing_solution=solution_display&&saved_solution.as_ref().is_some_and(|sol|sol.epoch==level.epoch);
+            if graph_display&&!showing_solution{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
+            if opportunity_display&&!showing_solution{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h,effective.physics);}
             draw_reconstruction(dc,s,scale,&spec);
-            if model_debug{if let Some(frame)=s.frame(){draw_model_geometry(dc,frame,effective.physics,scale);}}
+            if model_debug&&!showing_solution{if let Some(frame)=s.frame(){draw_model_geometry(dc,frame,effective.physics,scale);}}
             label(dc,12,126,&format!("{} | {} reload settings | {} debug",model_key.as_deref().unwrap_or("unseeded"),bindings.name(Action::ModelReload),bindings.name(Action::PlanDebug)),WHITE);
             if let Some(e)=&model_error{label(dc,12,107,&format!("Model config: {e}"),RED);}
-            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug,s.horizon(),s.earliest());}
+            if showing_solution{
+                let sol=saved_solution.as_ref().unwrap();
+                // A different inspection anchor is not the route's clock.
+                let time=if player_plan.is_some(){Some(s.offset)}else{None};
+                draw_solution(dc,&sol.route,time,false,None,&bindings);
+            }
+            else if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug,s.horizon(),s.earliest());}
             else if let Some(e)=&plan_error{label(dc,12,145,&format!("PLAYER: {e}"),GOLD);}
             else{label(dc,12,145,&format!("{} player reachability | {} cursor origin",bindings.name(Action::PlayerPlan),bindings.name(Action::PlanOrigin)),WHITE);}
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
@@ -940,6 +1023,14 @@ pub fn run()->Result<(),String>{
         let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
         label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | outline fits {} | {} route edges | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,fitted,edges,samples),WHITE);
         label(dc,12,107,&format!("{} | attempt {} | t={:.2}s | jump {}",bootstrap.status(),level.restart_count,level.attempt_elapsed(now).unwrap_or(0.),bindings.name(Action::GameJump)),WHITE);
+        if solution_display{
+            if let Some(sol)=saved_solution.as_ref().filter(|sol|sol.epoch==level.epoch){
+                let synced=sol.restart_based&&!sol.route.assumed_origin&&level.seed_verified&&level.restart_count>sol.attempt&&level.phase==Phase::Running;
+                let time=if synced{level.attempt_elapsed(now)}else{None};
+                draw_solution(dc,&sol.route,time,synced,level.ninja,&bindings);
+                if !synced{label(dc,12,240,"Static route reference; timing requires a verified restart-based solution and new attempt.",WHITE);}
+            }
+        }
         timeline_bar(dc,w,h,None,&bindings,effective.search.horizon_seconds as f64,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}

@@ -217,6 +217,41 @@ impl Guide{
     }
 }
 type Key=(i32,i32,i32,i32,bool,i8,u8);
+/// Detached completed candidate, independent of the search's retained layers.
+/// Only one selected chain is stored. Time remains relative to its frozen anchor.
+#[derive(Clone,Debug)]
+pub struct Solution{
+    pub nodes:Vec<Node>,
+    pub traces:Vec<(Risk,Vec<Point>)>,
+    pub scale:f32,pub physics:Physics,pub assumed_origin:bool,
+    pub goals:Goals,
+}
+impl Solution{
+    pub fn duration(&self)->f64{self.nodes.len().saturating_sub(1) as f64*DT}
+    pub fn risk(&self)->Risk{self.nodes.last().map_or(Risk::Unknown,|n|n.state.risk)}
+    pub fn pose(&self,t:f64)->Option<&Node>{
+        if !t.is_finite()||t<0.||t>self.duration()+1e-6{return None;}
+        self.nodes.get((t/DT).round() as usize)
+    }
+    pub fn action_at(&self,t:f64)->Option<Move>{
+        if !t.is_finite()||t<0.||t>=self.duration()-1e-6{return None;}
+        self.nodes.get(((t+1e-8)/DT).floor() as usize+1).map(|n|n.action)
+    }
+    pub fn switch_time(&self)->Option<f64>{
+        self.nodes.iter().position(|n|n.state.stage>=1).map(|i|i as f64*DT)
+    }
+    /// Compress continuous holds, but keep repeated jump impulses separate.
+    pub fn actions(&self)->Vec<(f64,f64,Move)>{
+        let mut result:Vec<(f64,f64,Move)>=vec![];
+        for (i,n) in self.nodes.iter().enumerate().skip(1){
+            let start=(i-1) as f64*DT;let end=i as f64*DT;
+            if let Some(last)=result.last_mut(){if last.2==n.action&&!n.action.jumps(){last.1=end;continue;}}
+            result.push((start,end,n.action));
+        }
+        result
+    }
+}
+
 pub struct Planner{
     pub layers:Vec<Layer>,pub goals:Option<Goals>,pub origin:Point,pub assumed_origin:bool,
     pub completion:Option<(usize,usize)>,pub stopped:bool,pub initial_block:Option<Block>,
@@ -431,6 +466,14 @@ impl Planner{
         }
         std::cell::Ref::map(self.trace_cache.borrow(),|v|&v.as_ref().unwrap().1)
     }
+    pub fn solution(&self)->Option<Solution>{
+        let (k,i)=self.completion?;let goals=self.goals?;
+        let nodes:Vec<Node>=self.path(k,i).into_iter().cloned().collect();
+        if nodes.len()!=k+1||nodes.last()?.state.stage!=2{return None;}
+        let traces=self.path_trace(k,i).clone();
+        if traces.len()!=k{return None;}
+        Some(Solution{nodes,traces,scale:self.scale,physics:self.physics,assumed_origin:self.assumed_origin,goals})
+    }
     pub fn terminal_rejections(&self)->Option<usize>{(self.stopped&&self.initial_block.is_none()).then_some(self.rejected)}
     pub fn at_probe(&self,p:Point)->Vec<Option<Risk>>{
         if self.initial_block.is_some(){return vec![None;self.layers.len()];}
@@ -463,6 +506,11 @@ impl Planner{
         assert!(path.iter().any(|n|n.state.stage==1));assert_eq!(path.last().unwrap().state.stage,2);
         assert_eq!(p.layers[0].nodes[0].state.p,l.ninja.unwrap());
         assert!(p.done());assert_eq!(p.status(),"exit reached (model)");
+        let solved=p.solution().expect("detached completed route");
+        assert_eq!(solved.nodes.len(),k+1);assert_eq!(solved.duration(),k as f64*DT);
+        assert!(solved.switch_time().unwrap()<=solved.duration());
+        assert!(solved.action_at(0.).is_some());assert!(solved.action_at(solved.duration()).is_none());
+        assert_eq!(solved.pose(solved.duration()).unwrap().state.stage,2);
         let traces=p.path_trace(k,i);assert_eq!(traces.len(),k);
         assert!(traces.last().unwrap().1.last().unwrap().distance(path.last().unwrap().state.p)<0.01);
     }
@@ -472,6 +520,7 @@ impl Planner{
         let search=crate::model_config::Search{beam_width:8,horizon_seconds:6,..Default::default()};
         let mut p=Planner::with_search(&s,&t,l.ninja.unwrap(),Point::default(),1.,Physics::default(),false,search).unwrap();
         for _ in 0..65{p.advance(8);}
+        assert!(p.solution().is_none());
         assert_eq!(p.latest(),6.);assert!(p.done());assert_eq!(p.status(),"time limit reached");
         assert!(p.retained_states()<=1+60*8);assert!(p.layer(5.5).is_some());
     }

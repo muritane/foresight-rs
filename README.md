@@ -2,6 +2,12 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.19.0 — completed solution overlay
+
+A completed switch-to-exit candidate is automatically extracted from the retained parent chain. S (solution_overlay) toggles the full route independently of the timeline and search diagnostics. The route has direction arrows, time marks, switch/exit milestones, modeled ninja pose, and the current/next action intervals. Green means model-clear, amber conditional, gray unknown; these are not verified game solutions. Time marks and objective contact times are approximate decision-slice times. The completed route remains visible while scrubbing earlier or later times, rather than switching to an unrelated best partial path. S restores the previous reachability view without discarding the search.
+
+The completed candidate is kept in memory when the timeline closes or the same level is restarted. A restart-based plan with a non-assumed origin can show elapsed-time reference guidance after a subsequent verified restart. Live player deviation is displayed when detected; divergence is not automatically corrected and no input is injected. Plans created from a live anchor or manual/uncertain origin remain static references. A new search, level/scale recalibration or successful model reload invalidates the saved candidate. Route data is not persisted to disk. Existing key files inherit S unless explicitly overridden; use the central key map to change it.
+
 ## v0.18.0 — full-level horizon and compact search history
 
 The default timeline and player search horizon is now 60 seconds (600 decision layers at 0.1 s). Override search.horizon_seconds (integer 1–60) and search.stop_on_goal (default true) in the existing profile or level settings. U reloads; if the horizon changed the frozen timeline closes, so press T then B again. Enemy predictions are frozen for the configured horizon; verified periodic patrols repeat, observed linear routes with both learned reversals use a constant-time folded phase. Missing/unverified predictions remain unknown rather than being invented. A 60-second horizon is not a guarantee of prediction accuracy. The planner stops at the first retained layer reaching the exit after the switch, at the horizon, or when no successor remains. The completion can be conditional or unknown depending on evidence; it is not proof of a real solution. Set stop_on_goal false to keep exploring other retained candidates.

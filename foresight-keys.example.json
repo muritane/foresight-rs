@@ -26,5 +26,6 @@
   "plan_origin": "M",
   "plan_follow": "CTRL+B",
   "plan_debug": "V",
-  "model_reload": "U"
+  "model_reload": "U",
+  "solution_overlay": "S"
 }

@@ -71,10 +71,11 @@ pub struct Learner {
     /// Separate display geometry from timed samples used for validation.
     trace:Vec<Point>,
     retained_trace:Vec<Point>,
+    pub coverage:crate::route::Coverage,
 }
 impl Default for Learner{
     fn default()->Self{Self{history:VecDeque::new(),patterns:Vec::new(),active:None,
-        last_search:f64::NEG_INFINITY,misses:0,trace:Vec::new(),retained_trace:Vec::new()}}
+        last_search:f64::NEG_INFINITY,misses:0,trace:Vec::new(),retained_trace:Vec::new(),coverage:crate::route::Coverage::default()}}
 }
 impl Learner{
     pub fn active_index(&self)->Option<usize>{self.active.filter(|_|self.misses==0).map(|a|a.index)}
@@ -89,6 +90,7 @@ impl Learner{
     /// Called on pauses, gaps, resets of tracking association. Keep learned
     /// patterns but invalidate their phase and unfinished observed segment.
     pub fn suspend(&mut self){
+        self.coverage.suspend();
         if self.trace.len()>=2{self.retained_trace=std::mem::take(&mut self.trace);}
         self.history.clear();self.active=None;self.misses=0;self.trace.clear();
         self.last_search=f64::NEG_INFINITY;
@@ -119,6 +121,7 @@ impl Learner{
             if dt>1.25||p.distance(last.position)>650.*s*dt as f32+8.*s{self.suspend();}
             else if dt<0.045{return;}
         }
+        self.coverage.observe(p,now,s);
         self.history.push_back(Sample{time:now,position:p});
         while self.history.len()>3200||self.history.front().is_some_and(|a|now-a.time>125.){
             self.history.pop_front();

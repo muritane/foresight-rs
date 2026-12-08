@@ -346,13 +346,13 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
     }
     if let Some(p)=frame.ninja{ring(dc,p,16.*scale,WHITE,2);}
     label(dc,12,31,&format!("{} of {} located | {} periodic | {} replay | {} provisional | {} unknown",frame.units.len()-unknown,frame.units.len(),confirmed,replay,provisional,unknown),WHITE);
-    if predicted{label(dc,12,50,if session.restart{"R = prior attempt | purple ? = simulation | unknown if no opening recorded"}else if frame.phase!=Phase::Running&&confirmed+provisional==0{"No moving-world forecast at anchor."}else{"Orange = periodic forecast | purple ? = provisional simulation | no player forecast"},WHITE);}
+    if predicted{label(dc,12,50,if session.restart{"R = prior attempt | purple ? = simulation | unknown if no opening recorded"}else if frame.phase!=Phase::Running&&confirmed+provisional==0{"No moving-world forecast at anchor."}else{"Orange = periodic forecast | purple ? = bounded route estimate | no player forecast"},WHITE);}
 }
 
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.12 | focus Flash Player, then wait for calibration.");
+    println!("Foresight N v0.13 | focus Flash Player, then wait for calibration.");
     println!("T timeline | O opportunity grid | P location probe | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
     let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME,0x4F,0x50];
     let mut old_keys=[false;20];
@@ -585,17 +585,15 @@ pub fn run()->Result<(),String>{
                     for pair in p.polyline.windows(2){line(dc,pair[0],pair[1],color,2);}
                 }
                 if patrol_display==2{
-                    for pair in d.patrol.retained_polyline().windows(2){
-                        line(dc,pair[0],pair[1],0x00917d67,1);
+                    let coverage=&d.patrol.coverage;
+                    for e in &coverage.edges{
+                        line(dc,e.a,e.b,unit_color(d.id),2);
+                        ring(dc,e.a,3.,unit_color(d.id),1);ring(dc,e.b,3.,unit_color(d.id),1);
                     }
-                    let trace=d.patrol.observed_polyline();
-                    for pair in trace.windows(2){line(dc,pair[0],pair[1],0x00ffca28,2);}
-                    for (i,p) in trace.iter().enumerate(){
-                        ring(dc,*p,if i==0{4.}else{3.},0x00ffca28,1);
+                    for turn in &coverage.turns{
+                        ring(dc,turn.point,if turn.count>=2{6.}else{4.},if turn.count>=2{0x0052d860}else{0x00ffca28},1);
                     }
-                    if let Some(a)=trace.first(){
-                        label(dc,a.x as i32+4,a.y as i32+5,&format!("D{} trace",d.id),CYAN);
-                    }
+
                 }
             }
         }
@@ -627,25 +625,27 @@ pub fn run()->Result<(),String>{
             let status=if d.orientation.turning{format!("D{} / TURN",d.id)}else if let Some(loop_model)=d.patrol.active_pattern(){
                 format!("D{} / {:.1}s",d.id,loop_model.period)
             }else if !d.patrol.patterns.is_empty(){format!("D{} / syncing",d.id)}
-            else{format!("D{} / learning {:.1}s",d.id,d.patrol.observed_seconds())};
+            else{format!("D{} / {} edges",d.id,d.patrol.coverage.edges.len())};
             labels.push((d.id,p,status,unit_color(d.id)));
             if level.phase==Phase::Running||level.world_moving{
-                let future=d.patrol.future_polyline(now,0.8,16);
+                let mut future=d.patrol.future_polyline(now,0.8,16);
+                let mut forecast_color=ORANGE;
+                if future.len()<2{
+                    forecast_color=0x00d88cdb;
+                    future.clear();
+                    for i in 0..=16{
+                        if let Some(q)=d.patrol.coverage.predict(p,d.association_velocity,i as f64*0.05,scale){future.push(q);}
+                        else{break;}
+                    }
+                }
                 if future.len()>1{
                     let mut b=future[0];
                     for pair in future.windows(2){
                         if terrain.as_ref().is_some_and(|t|t.crosses_solid(pair[0],pair[1])){break;}
-                        line(dc,pair[0],pair[1],ORANGE,3);b=pair[1];
+                        line(dc,pair[0],pair[1],forecast_color,3);b=pair[1];
                     }
-                    ring(dc,b,(spec.drone_body*scale).max(4.),ORANGE,1);
-                }else if d.patrol.patterns.is_empty(){
-                    // A short linear hint only while no periodic model exists.
-                    if let Some(b)=d.predicted(0.25){
-                        if b.finite(){
-                            let b=Point::new(b.x.clamp(0.,(w-1) as f32),b.y.clamp(0.,(h-1) as f32));
-                            if !terrain.as_ref().is_some_and(|t|t.crosses_solid(p,b)){arrow(dc,p,b,ORANGE);}
-                        }
-                    }
+                    ring(dc,b,(spec.drone_body*scale).max(4.),forecast_color,1);
+
                 }
             }
         }
@@ -675,8 +675,9 @@ pub fn run()->Result<(),String>{
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         let directed=level.drones.iter().filter(|d|d.visible&&d.heading.is_some()).count();
         let fitted=scene.drone_sprites.len();
+        let edges:usize=level.drones.iter().map(|d|d.patrol.coverage.edges.len()).sum();
         let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
-        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | outline fits {} | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,fitted,samples),WHITE);
+        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | outline fits {} | {} route edges | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,fitted,edges,samples),WHITE);
         timeline_bar(dc,w,h,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}

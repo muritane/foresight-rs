@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.13.0 — compact observed route coverage
+
+Each unit keeps a persistent union of approximately collinear observed segments, independently of the bounded timestamped samples used to validate timing. Consecutive measured positions within a 3-reference-pixel margin extend an existing segment only when they reach beyond its endpoints. Repeated traversal of already covered space does not add another polyline. Disconnected observations are not joined across temporal gaps above 0.28 s. G displays these compact candidate edges alongside confirmed graph routes; F2 shows the compact line endpoints and observed reversal markers. Small cyan rings are endpoint/first-turn evidence; green larger rings mark repeated turns. The geometry is capped at 256 segments and 256 turn markers per unit. A very complex or noisy path can remain fragmented; no exact geometry is claimed.
+
+Live arrows and the T timeline use a synchronized timed patrol first. Otherwise, a purple provisional estimate projects recent measured speed onto one unambiguous observed line segment. It may reverse at an endpoint only after at least two observed reversals near that endpoint in the corresponding direction. If a route ends without turn evidence, has ambiguous branches, or lacks motion evidence, the forecast becomes unknown rather than extrapolating outside the observed region. Recorded restart prefixes remain replay evidence, not a guarantee of future behavior. Terrain clipping remains active. This is a conservative model; provisional reflections do not yet model turn dwell time or acceleration, and general branch traversal requires a confirmed timed patrol.
+
+Compact routes persist in the existing v6 cache using an optional field. Older caches retain timed patrols and rebuild spatial coverage from saved measured openings when available. No identity-matching changes are made; the coupled body/dot tracker is unchanged. Raw observation history is still bounded and retained separately for periodic validation, not rendered as an accumulating trace.
+
 ## v0.12.0 — coupled octagonal body and dot tracking
 
 The previous non-passing corridor assumption was wrong for the reported pass-through behavior. Live association no longer imposes fixed spatial order or simulates inter-drone bounces; the forecast likewise permits overlap (terrain handling remains approximate). A real observed turn is permitted. Measured center displacement sets translation; eye orientation and its rotation provide independent matching evidence, not forced velocity reversal.

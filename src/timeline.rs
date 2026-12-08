@@ -2,11 +2,6 @@
 //! freezes its anchor and model predictions; it never changes the live tracker.
 use crate::{Point,level::{Level,Kind,Phase},terrain::Terrain};
 use std::collections::VecDeque;
-use crate::encounter::Body;
-// N drones may overlap: no artificial pair reflection.
-fn advance_independent(bodies:&mut [Option<Body>],dt:f32){
-    for b in bodies.iter_mut().flatten(){b.position.x+=b.velocity.x*dt;b.position.y+=b.velocity.y*dt;}
-}
 
 pub const PAST:f64=30.;
 pub const FUTURE:f64=5.;
@@ -66,51 +61,26 @@ impl History{
         let scale=scale.max(0.15);
         let running=level.phase==Phase::Running||level.world_moving;
         let mut previous:Vec<_>=anchor.units.iter().map(|d|d.position).collect();
-        let mut periodic:Vec<_>=level.drones.iter().map(|d|
-            running&&d.visible&&d.patrol.predict(now,0.).is_some()).collect();
-        let mut bodies:Vec<_>=level.drones.iter().enumerate().map(|(i,d)|{
-            if !running||d.samples.len()<2||!d.coasting(now){return None;}
-            let position=previous[i]?;
-            let v=d.association_velocity;
-            if !v.finite(){return None;}
-            Some(Body{position,velocity:v})
-        }).collect();
-        // Keep synchronized motion unless a predicted head-on encounter
-        // contradicts it. Provisional units are simulated together.
         for k in 1..=(FUTURE/STEP).round() as usize{
             let ahead=k as f64*STEP;
-            let before=bodies.clone();
-            advance_independent(&mut bodies,STEP as f32);
             let units=level.drones.iter().enumerate().map(|(i,d)|{
                 let mut evidence=Evidence::Unknown;
                 let mut position=None;
                 if running&&previous[i].is_some(){
-                    if periodic[i]{
+                    if d.visible{
                         position=d.patrol.predict(now,ahead);
                         if position.is_some(){evidence=Evidence::Forecast;}
-                    }else if let Some(mut b)=bodies[i]{
-                        // Approximate wall response, not a terrain-accurate
-                        // game simulation. Stop if both directions blocked.
-                        if terrain.is_some_and(|t|t.crosses_solid(previous[i].unwrap(),b.position)){
-                            if let Some(old)=before[i]{
-                                b=old;b.velocity.x= -b.velocity.x;b.velocity.y= -b.velocity.y;
-                                let next=Point::new(b.position.x+b.velocity.x*STEP as f32,b.position.y+b.velocity.y*STEP as f32);
-                                if terrain.is_none_or(|t|!t.crosses_solid(b.position,next)){b.position=next;}
-                                else{b.velocity=Point::default();}
-                                bodies[i]=Some(b);
-                            }
+                    }
+                    if position.is_none()&&d.samples.len()>=2&&d.coasting(now){
+                        if let Some(origin)=anchor.units[i].position{
+                            position=d.patrol.coverage.predict(origin,d.association_velocity,ahead,scale);
+                            if position.is_some(){evidence=Evidence::Provisional;}
                         }
-                        position=Some(b.position);evidence=Evidence::Provisional;
                     }
                 }
                 if let Some(p)=position{
                     if !p.finite()||terrain.is_some_and(|t|t.crosses_solid(previous[i].unwrap(),p)){
-                        position=None;evidence=Evidence::Unknown;bodies[i]=None;periodic[i]=false;
-                    }else if periodic[i]{
-                        // Keep the collision simulator synchronized with the
-                        // timed patrol rather than letting it drift.
-                        let old=previous[i].unwrap();
-                        bodies[i]=Some(Body{position:p,velocity:Point::new((p.x-old.x)/STEP as f32,(p.y-old.y)/STEP as f32)});
+                        position=None;evidence=Evidence::Unknown;
                     }
                 }
                 previous[i]=position;
@@ -126,51 +96,34 @@ impl History{
 fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Session{
     let mut objects=Frame::observed(level,now).objects;
     for o in &mut objects{o.collected=false;}
-    let mut bodies=vec![None;level.drones.len()];
     let alignments:Vec<_>=level.drones.iter().map(|d|{
         let mut learner=crate::patrol::Learner::default();
         learner.patterns=d.patrol.patterns.clone();
         for s in &d.attempts.best{learner.observe(s.position,s.time,scale);}
         learner
     }).collect();
-    let mut periodic:Vec<_>=alignments.iter().zip(&level.drones).map(|(a,d)|a.predict(d.attempts.duration(),0.).is_some()).collect();
+    let mut previous=vec![None;level.drones.len()];
     let mut frames=Vec::new();
     for k in 0..=(FUTURE/STEP).round() as usize{
         let t=k as f64*STEP;
-        let before=bodies.clone();
-        if k>0{advance_independent(&mut bodies,STEP as f32);}
         let mut units=Vec::new();
         for (i,d) in level.drones.iter().enumerate(){
             let mut evidence=Evidence::Unknown;let mut position=None;
             if let Some(p)=d.attempts.position(t){
-                // Recorded prefix takes priority over simulated positions.
                 position=Some(p);evidence=Evidence::Replay;
-                bodies[i]=d.attempts.velocity(t).filter(|v|v.finite()&&v.distance(Point::default())<650.*scale)
-                    .map(|velocity|Body{position:p,velocity});
-            }else if t>d.attempts.duration()&& !d.attempts.best.is_empty(){
-                if periodic[i]{
-                    let end=d.attempts.duration();
-                    position=alignments[i].predict(end,t-end);
-                    if let (Some(p),Some(old))=(position,before[i]){
-                        bodies[i]=Some(Body{position:p,velocity:Point::new((p.x-old.position.x)/STEP as f32,(p.y-old.position.y)/STEP as f32)});
-                    }
-                    if position.is_some(){evidence=Evidence::Forecast;}
+            }else if t>d.attempts.duration()&&!d.attempts.best.is_empty(){
+                let end=d.attempts.duration();
+                position=alignments[i].predict(end,t-end);
+                if position.is_some(){evidence=Evidence::Forecast;}
+                else if let (Some(last),Some(v))=(d.attempts.best.last(),d.attempts.velocity(end)){
+                    position=d.patrol.coverage.predict(last.position,v,t-end,scale);
+                    if position.is_some(){evidence=Evidence::Provisional;}
                 }
-                if position.is_none(){if let Some(mut b)=bodies[i]{
-                    if let Some(old)=before[i]{if terrain.is_some_and(|m|m.crosses_solid(old.position,b.position)){
-                        b=old;b.velocity.x= -b.velocity.x;b.velocity.y= -b.velocity.y;
-                        let q=Point::new(b.position.x+b.velocity.x*STEP as f32,b.position.y+b.velocity.y*STEP as f32);
-                        if terrain.is_none_or(|m|!m.crosses_solid(b.position,q)){b.position=q;}else{b.velocity=Point::default();}
-                    }}
-                    bodies[i]=Some(b);position=Some(b.position);evidence=Evidence::Provisional;
+                if let Some(p)=position{if !p.finite()||terrain.is_some_and(|m|p.x<0.||p.y<0.||p.x>=m.width as f32||p.y>=m.height as f32||previous[i].is_some_and(|b|m.crosses_solid(b,p))){
+                    position=None;evidence=Evidence::Unknown;
                 }}
-                if let Some(p)=position{if !p.finite()||terrain.is_some_and(|m|p.x<0.||p.y<0.||p.x>=m.width as f32||p.y>=m.height as f32||before[i].is_some_and(|b|m.crosses_solid(b.position,p))){
-                    position=None;evidence=Evidence::Unknown;bodies[i]=None;periodic[i]=false;
-                }}
-            }else{
-                // Unknown recorded interval: do not claim a measured path.
-                bodies[i]=None;
             }
+            previous[i]=position;
             units.push(UnitState{id:d.id,position,evidence});
         }
         frames.push(Frame{time:now+t,phase:Phase::Waiting,units,objects:objects.clone(),ninja:if k==0{level.spawn}else{None}});
@@ -211,19 +164,22 @@ impl Session{
         s.set_offset(1.);assert_eq!(s.frame().unwrap().units[0].evidence,Evidence::Unknown);
         assert!(s.frame().unwrap().ninja.is_none());
     }
-    #[test]fn unlearned_moving_drone_has_future(){
+    #[test]fn partial_route_forecast_stays_within_observed_range(){
         let mut l=Level::default();l.locked=true;l.phase=Phase::Running;
         let mut d=Drone::new(1,Point::new(50.,30.));
         d.last_seen=Some(1.);d.association_velocity=Point::new(40.,0.);
         d.samples.push_back((0.9,Point::new(46.,30.)));
-        d.samples.push_back((1.,d.position));l.drones.push(d);
+        d.samples.push_back((1.,d.position));
+        for i in 0..21{d.patrol.coverage.observe(Point::new(i as f32*5.,30.),i as f64*0.1,1.);}
+        l.drones.push(d);
         let mut s=History::default().freeze(&l,1.,None).unwrap();
         s.set_offset(1.);
         let u=&s.frame().unwrap().units[0];
         assert_eq!(u.evidence,Evidence::Provisional);
         assert!(u.position.unwrap().distance(Point::new(90.,30.))<1.);
+        s.set_offset(2.);assert_eq!(s.frame().unwrap().units[0].evidence,Evidence::Unknown);
     }
-    #[test]fn paused_restart_uses_recorded_prefix_then_simulates(){
+    #[test]fn paused_restart_does_not_extrapolate_outside_recorded_route(){
         let mut l=Level::default();l.locked=true;l.phase=Phase::Waiting;
         let mut d=Drone::new(1,Point::new(999.,20.));
         for i in 0..21{let t=i as f64*0.1;d.attempts.record(t,Point::new(20.+t as f32*40.,20.));}
@@ -232,7 +188,7 @@ impl Session{
         assert!(s.restart);assert_eq!(s.frame().unwrap().units[0].position,Some(Point::new(20.,20.)));
         s.set_offset(1.);assert_eq!(s.frame().unwrap().units[0].evidence,Evidence::Replay);
         s.set_offset(3.);let u=&s.frame().unwrap().units[0];
-        assert_eq!(u.evidence,Evidence::Provisional);assert!(u.position.unwrap().distance(Point::new(140.,20.))<1.);
+        assert_eq!(u.evidence,Evidence::Unknown);assert!(u.position.is_none());
     }
     #[test]fn epoch_resets_history(){
         let mut h=History::default();let mut l=Level::default();l.locked=true;

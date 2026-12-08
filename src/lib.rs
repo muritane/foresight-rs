@@ -34,3 +34,5 @@ pub mod opportunity;
 pub mod heading;
 
 pub mod sprite;
+
+pub mod route;

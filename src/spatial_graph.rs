@@ -94,10 +94,7 @@ impl PatrolGraph {
             graph.add(RouteId{unit:d.id,pattern},p);
         }}
         for d in &level.drones{
-            let saved:Vec<_>=d.attempts.best.iter().map(|s|s.position).collect();
-            graph.add_candidate(d.id,&crate::patrol::simplify(&saved,3.));
-            graph.add_candidate(d.id,d.patrol.retained_polyline());
-            graph.add_candidate(d.id,d.patrol.observed_polyline());
+            for e in &d.patrol.coverage.edges{graph.add_candidate(d.id,&[e.a,e.b]);}
         }
         graph
     }

@@ -314,6 +314,52 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
     }
 }
 
+fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings){
+    use foresight_rs::player_plan::Risk;
+    let color=|r|match r{Risk::Clear=>BLUE,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
+    let Some(layer)=plan.layer(time)else{
+        label(dc,12,145,&format!("PLAYER: computed through {:.1}s | selected time not computed",plan.latest()),WHITE);return;
+    };
+    for n in &layer.nodes{ring(dc,n.state.p,2.5,color(n.state.risk),1);}
+    if let Some(g)=plan.goals{
+        ring(dc,g.switch,10.,GOLD,2);ring(dc,g.exit,12.,BLUE,2);
+        label(dc,g.switch.x as i32+12,g.switch.y as i32+5,"1 SWITCH",GOLD);
+        label(dc,g.exit.x as i32+12,g.exit.y as i32+5,"2 EXIT",BLUE);
+    }
+    if let Some((k,i))=plan.best(time){
+        let path=plan.path(k,i);
+        for n in &path{for pair in n.trace.windows(2){line(dc,pair[0],pair[1],color(n.state.risk),2);}}
+        if let Some(n)=path.last(){
+            ring(dc,n.state.p,10.,color(n.state.risk),3);
+            label(dc,n.state.p.x as i32+12,n.state.p.y as i32-20,&format!("NINJA model / {}",n.action.name()),color(n.state.risk));
+            let stage=if plan.goals.is_none(){"local only: need one switch and one exit"}else{match n.state.stage{0=>"toward switch",1=>"switch reached; toward exit",_=>"candidate round trip found"}};
+            label(dc,12,164,&format!("{} | {:?} | vx {:.0} vy {:.0} | {}",stage,n.state.risk,n.state.v.x,n.state.v.y,if n.state.grounded{"ground"}else if n.state.wall!=0{"wall"}else{"air"}),WHITE);
+        }
+        if path.len()>1{
+            let mut actions=Vec::new();let mut last=None;
+            for (j,n) in path.iter().enumerate().skip(1){if last!=Some(n.action){actions.push(format!("{:.1}:{}",(j-1) as f64*0.1,n.action.name()));last=Some(n.action);}}
+            label(dc,12,183,&format!("Actions: {}",actions.into_iter().take(7).collect::<Vec<_>>().join(" | ")),WHITE);
+        }
+    }
+    label(dc,12,145,&format!("PLAYER {:.1}/{:.1}s | {} states | {} | blue=model-clear amber=conditional gray=unknown",
+        time,plan.latest(),layer.nodes.len(),if plan.done(){"search ended"}else{"expanding"}),WHITE);
+    label(dc,12,202,&format!("{} planner | {} cursor origin | {} follow | estimated physics / no inputs sent",keys.name(Action::PlayerPlan),keys.name(Action::PlanOrigin),keys.name(Action::PlanFollow)),WHITE);
+    if plan.assumed_origin{label(dc,12,221,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
+    if let Some(p)=probe{
+        let values=plan.at_probe(p);
+        let left=24.;let right=(w-24).max(25) as f32;let y=(h-112).max(0) as f32;
+        let x=|t:f64|left+(right-left)*(t/foresight_rs::timeline::FUTURE) as f32;
+        line(dc,Point::new(left,y),Point::new(right,y),0x00484848,2);
+        for (i,r) in values.iter().enumerate(){if let Some(r)=r{
+            let t=i as f64*0.1;
+            line(dc,Point::new(x((t-0.05).max(0.)),y),Point::new(x((t+0.05).min(foresight_rs::timeline::FUTURE)),y),color(*r),5);
+        }}
+        let first=values.iter().enumerate().find_map(|(i,r)|r.map(|r|(i,r)));
+        let msg=first.map_or("Reachability probe: not found in retained states".into(),|(i,r)|format!("Reachability probe: first {:.1}s {:?} (colored intervals = reached)",i as f64*0.1,r));
+        label(dc,24,y as i32-17,&msg,WHITE);
+    }
+}
+
 fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32,spec:&ninja::NinjaSpec){
     use foresight_rs::timeline::Evidence;
     let Some(frame)=session.frame()else{
@@ -422,7 +468,7 @@ impl Drop for InputMonitor{
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.15 | focus Flash Player, wait at restart dialog, then press JUMP.");
+    println!("Foresight N v0.16 | focus Flash Player, wait at restart dialog, then press JUMP.");
     let binding_path=std::path::Path::new("foresight-keys.json");
     let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
     let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
@@ -447,6 +493,9 @@ pub fn run()->Result<(),String>{
     let mut bootstrap=foresight_rs::bootstrap::Bootstrap::default();
     let mut history=foresight_rs::timeline::History::default();
     let mut session:Option<foresight_rs::timeline::Session>=None;
+    let mut player_plan:Option<foresight_rs::player_plan::Planner>=None;
+    let mut plan_follow=true;
+    let mut plan_error:Option<String>=None;
     let mut session_graph:Option<foresight_rs::spatial_graph::PatrolGraph>=None;
     let mut graph_display=false;
     let mut opportunity_display=true;
@@ -575,7 +624,7 @@ pub fn run()->Result<(),String>{
         let event=bootstrap.update(&mut level,&scene,now,scale,key_event);
         input.configure(target,scene.dialog.is_some());
         if matches!(event,foresight_rs::bootstrap::Event::Seeded|foresight_rs::bootstrap::Event::Resynced){
-            session=None;session_graph=None;session_terrain=None;probe=None;
+            session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;
             println!("Restart {} confirmed; {} seeded drone IDs.",level.restart_count,level.drones.len());
         }
         if event==foresight_rs::bootstrap::Event::Rejected{eprintln!("Opening not verified; return to restart dialog and press the configured jump key.");}
@@ -600,7 +649,7 @@ pub fn run()->Result<(),String>{
             }
         }
         if history.reset_if_changed(level.epoch){
-            session=None;session_graph=None;session_terrain=None;probe=None;graph_update=f64::NEG_INFINITY;
+            session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;graph_update=f64::NEG_INFINITY;
         }
         history.record(&level,now);
         if now-graph_update>=0.5{
@@ -608,20 +657,36 @@ pub fn run()->Result<(),String>{
             graph_update=now;
         }
         if (pressed(Action::Timeline)||pressed(Action::LiveTimeline))&&bootstrap.ready(){
-            if session.is_some(){session=None;session_graph=None;session_terrain=None;probe=None;}
+            if session.is_some(){session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;}
             else{
                 session=if pressed(Action::LiveTimeline){history.freeze_live(&level,now,terrain.as_ref(),scale)}else{history.freeze_scaled(&level,now,terrain.as_ref(),scale)};
                 if session.is_some(){session_terrain=terrain.clone();probe=None;session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
             }
         }
         if let Some(s)=&mut session{
+            if pressed(Action::PlayerPlan)&&player_plan.is_some(){player_plan=None;plan_error=None;}
+            else if pressed(Action::PlayerPlan)||pressed(Action::PlanOrigin){
+                let manual=pressed(Action::PlanOrigin);
+                let origin=if manual{cursor(x,y,w,h)}else{s.anchor_frame().and_then(|f|f.ninja)};
+                let velocity=if manual{None}else{s.anchor_velocity()};
+                let result=(||{
+                    let p=origin.ok_or("Ninja not found: use cursor origin shortcut in timeline")?;
+                    let t=session_terrain.as_ref().ok_or("Terrain unavailable")?;
+                    let physics=foresight_rs::player_plan::Physics::load(std::path::Path::new("foresight-physics.json"))?;
+                    foresight_rs::player_plan::Planner::new(s,t,p,velocity.unwrap_or_default(),scale,physics,manual||velocity.is_none())
+                })();
+                match result{Ok(p)=>{player_plan=Some(p);plan_follow=true;plan_error=None;s.set_offset(0.);},Err(e)=>{player_plan=None;plan_error=Some(e);}}
+            }
+            if pressed(Action::PlanFollow){plan_follow=!plan_follow;}
+            if let Some(p)=&mut player_plan{p.advance(32);if plan_follow{s.set_offset(p.latest());}}
             if pressed(Action::Probe){probe=cursor(x,y,w,h);}
-            if pressed(Action::TimelineBack){s.set_offset(s.offset-0.1);}
-            if pressed(Action::TimelineForward){s.set_offset(s.offset+0.1);}
-            if pressed(Action::TimelineHome){s.set_offset(0.);}
+            if pressed(Action::TimelineBack){plan_follow=false;s.set_offset(s.offset-0.1);}
+            if pressed(Action::TimelineForward){plan_follow=false;s.set_offset(s.offset+0.1);}
+            if pressed(Action::TimelineHome){plan_follow=false;s.set_offset(0.);}
             if held[Action::TimelineScrub as usize]{
                 if let Some(p)=cursor(x,y,w,h){
                     if p.y>=(h-55) as f32{
+                        plan_follow=false;
                         let frac=((p.x-24.)/((w-48).max(1) as f32)).clamp(0.,1.);
                         s.set_offset(s.earliest()+(foresight_rs::timeline::FUTURE-s.earliest())*frac as f64);
                     }
@@ -642,7 +707,7 @@ pub fn run()->Result<(),String>{
         }}
         if let Some(e)=&binding_error{label(dc,12,126,&format!("Keys error: {e} (previous bindings active)"),RED);}
         if !bootstrap.ready(){
-            session=None;session_graph=None;session_terrain=None;probe=None;
+            session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;
             label(dc,12,12,bootstrap.status(),WHITE);
             label(dc,12,31,&format!("Jump key: {} | {} recalibrate | detected drones {}",bindings.name(Action::GameJump),bindings.name(Action::Recalibrate),scene.drones.len()),WHITE);
             label(dc,12,50,"Wait for READY at the death/restart prompt, then press jump normally.",WHITE);
@@ -654,6 +719,9 @@ pub fn run()->Result<(),String>{
             if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
             if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h);}
             draw_reconstruction(dc,s,scale,&spec);
+            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings);}
+            else if let Some(e)=&plan_error{label(dc,12,145,&format!("PLAYER: {e}"),GOLD);}
+            else{label(dc,12,145,&format!("{} player reachability | {} cursor origin",bindings.name(Action::PlayerPlan),bindings.name(Action::PlanOrigin)),WHITE);}
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
             let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
             label(dc,12,88,&format!("LIVE tracker: {} | {} samples | {} learned | {} refresh inspection",if level.world_moving{"MOVING"}else{"STILL / uncertain"},samples,learned,bindings.name(Action::Timeline)),WHITE);

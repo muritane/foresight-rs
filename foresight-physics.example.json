@@ -1,0 +1,17 @@
+{
+  "gravity": 1000,
+  "acceleration": 1200,
+  "air_acceleration": 550,
+  "brake": 1500,
+  "max_run_speed": 340,
+  "jump_speed": 480,
+  "max_fall_speed": 700,
+  "wall_slide_speed": 120,
+  "wall_jump_speed": 260,
+  "half_width": 8,
+  "half_height": 16,
+  "step_height": 5,
+  "landing_limit": 620,
+  "switch_radius": 24,
+  "exit_radius": 28
+}

@@ -21,5 +21,8 @@
   "probe": "P",
   "live_timeline": "SHIFT+T",
   "timeline_scrub": "CTRL",
-  "game_jump": "Z"
+  "game_jump": "Z",
+  "player_plan": "B",
+  "plan_origin": "SHIFT+B",
+  "plan_follow": "CTRL+B"
 }

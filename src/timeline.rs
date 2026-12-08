@@ -141,6 +141,14 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
 pub struct Session{pub anchor:f64,history:Vec<Frame>,future:Vec<Frame>,pub offset:f64,pub restart:bool}
 impl Session{
     pub fn future_frames(&self)->&[Frame]{&self.future}
+    pub fn anchor_frame(&self)->Option<&Frame>{self.history.last()}
+    pub fn anchor_velocity(&self)->Option<Point>{
+        if self.restart{return Some(Point::default());}
+        let a=self.anchor_frame()?;let p=a.ninja?;
+        let b=self.history.iter().rev().skip(1).find(|b|a.time-b.time>=0.08&&a.time-b.time<=0.25&&b.phase==Phase::Running&&b.ninja.is_some())?;
+        let q=b.ninja?;let dt=(a.time-b.time) as f32;
+        let v=Point::new((p.x-q.x)/dt,(p.y-q.y)/dt);v.finite().then_some(v)
+    }
     pub fn earliest(&self)->f64{self.history.first().map_or(0.,|f|f.time-self.anchor)}
     pub fn set_offset(&mut self,offset:f64){
         if offset.is_finite(){self.offset=offset.clamp(self.earliest(),FUTURE);}

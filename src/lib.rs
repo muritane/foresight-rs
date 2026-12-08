@@ -40,3 +40,5 @@ pub mod route;
 pub mod bootstrap;
 
 pub mod keybindings;
+
+pub mod player_plan;

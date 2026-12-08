@@ -1,0 +1,8 @@
+[package]
+name = "foresight-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Reusable visual tracking, prediction and navigation guidance"
+
+[dependencies]
+macroquad = "0.4"

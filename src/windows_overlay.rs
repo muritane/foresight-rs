@@ -143,7 +143,6 @@ impl Dib{
         self.copy_pixels(out);
         looks_like_n(out)
     }
-    fn take_jump(&self)->Option<f64>{self.state.lock().ok()?.pressed[Action::GameJump as usize].take()}
     fn clear(&self){
         unsafe{let r=RECT{left:0,top:0,right:self.w,bottom:self.h};
             FillRect(self.dc,&r,GetStockObject(BLACK_BRUSH as i32) as _);}
@@ -408,6 +407,7 @@ impl InputMonitor{
     fn take(&self)->([Option<f64>;N],[bool;N]){
         if let Ok(mut s)=self.state.lock(){let p=s.pressed;s.pressed.fill(None);(p,s.held)}else{([None;N],[false;N])}
     }
+    fn take_jump(&self)->Option<f64>{self.state.lock().ok()?.pressed[Action::GameJump as usize].take()}
     fn clear(&self){
         if let Ok(mut s)=self.state.lock(){s.target=0;s.armed=false;s.pressed.fill(None);s.held.fill(false);s.generation+=1;}
     }

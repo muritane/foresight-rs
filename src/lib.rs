@@ -25,3 +25,5 @@ pub mod terrain;
 
 pub mod spatial_graph;
 pub mod timeline;
+
+pub mod encounter;

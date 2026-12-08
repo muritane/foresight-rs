@@ -4,6 +4,7 @@ use crate::{Point,ninja::{self,Scene},vision::Detection};
 use std::collections::VecDeque;
 use crate::patrol::Learner;
 use crate::assignment::assign;
+use crate::encounter::{Body,advance_group};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase { Calibrating, Waiting, Running, Unknown }
@@ -180,7 +181,22 @@ impl Level {
         // Fixed number of identities. Merged components are not evidence
         // of a reversal, collision or disappearance.
         let obs=points(&scene.drones);
-        let predicted:Vec<_>=self.drones.iter().map(|d|d.association_position(now)).collect();
+        let mut bodies:Vec<_>=self.drones.iter().map(|d|{
+            if !running||!d.coasting(now){return None;}
+            // Synchronize last observations to previous frame time.
+            let elapsed=d.last_seen.map_or(0.,|t|(now-dt-t).clamp(0.,1.25)) as f32;
+            let v=d.association_velocity;
+            Some(Body{position:Point::new(d.position.x+v.x*elapsed,d.position.y+v.y*elapsed),velocity:v})
+        }).collect();
+        let turns=advance_group(&mut bodies,dt.clamp(0.,0.7) as f32,28.*s);
+        let predicted:Vec<_>=self.drones.iter().enumerate().map(|(i,d)|{
+            if turns[i]{bodies[i].unwrap().position}
+            else if let Some(b)=bodies[i]{
+                // During a gap use the encounter-aware state, not a stale
+                // periodic model that may have learned swapped identities.
+                if d.occluded{b.position}else{d.patrol.coast(now).unwrap_or(b.position)}
+            }else{d.position}
+        }).collect();
         let mut shared=vec![false;obs.len()];
         if running&&obs.len()<self.drones.len(){
             for i in 0..self.drones.len(){for j in i+1..self.drones.len(){
@@ -204,13 +220,14 @@ impl Level {
                     if error>gate&&local>gate{return f64::INFINITY;}
                     let dx=p.x-d.position.x;let dy=p.y-d.position.y;
                     let v=d.association_velocity;let speed=v.distance(Point::default());let travel=dx.hypot(dy);
-                    // Dot-product penalty discourages ID swapping/reversal at
-                    // crossings. Soft, so true observed turns remain possible.
-                    let opposite=if speed>12.*s&&travel>4.*s{
+                    // In a detected head-on encounter favor the reflected
+                    // position, not continuation through the neighboring unit.
+                    // Net displacement may still be forward after a turn.
+                    let opposite=if !turns[i]&&!d.occluded&&speed>12.*s&&travel>4.*s{
                         let cosine=(v.x*dx+v.y*dy)/(speed*travel);
-                        if cosine<0.{(-cosine)*12.*s}else{0.}
+                        if cosine<0.{(-cosine)*4.*s}else{0.}
                     }else{0.};
-                    error+opposite+0.08*route.min(50.*s)
+                    error+opposite+0.05*route.min(50.*s)
                 }else if route.is_finite(){
                     if route>30.*s&&local>gate{return f64::INFINITY;}
                     route+0.12*d.initial.distance(p).min(100.*s)+0.05*local.min(100.*s)
@@ -222,9 +239,22 @@ impl Level {
             }).collect()
         }).collect();
         let assignment=assign(&costs,110.,2.0);
-        for (d,j) in self.drones.iter_mut().zip(assignment){
-            if let Some(j)=j{d.observe(obs[j],now,s,running);}
-            else{d.miss(now,running);}
+        for (i,(d,j)) in self.drones.iter_mut().zip(assignment).enumerate(){
+            if let Some(j)=j{
+                d.observe(obs[j],now,s,running);
+                if turns[i]{
+                    // A modeled turn is a prior only. Apply it when the
+                    // observed center actually supports the reflected state.
+                    let b=bodies[i].unwrap();
+                    if b.position.distance(obs[j])<12.*s{
+                        d.association_velocity=b.velocity;
+                    }
+                }
+            }else{
+                d.miss(now,running);
+                // Keep the last measured position/time intact. No predicted
+                // positions are inserted into learning history.
+            }
         }
     }
     pub fn count(&self,k:Kind)->usize{self.statics.iter().filter(|o|o.kind==k&&!o.collected).count()}
@@ -240,7 +270,7 @@ mod tests{
     use super::*;
     use crate::ninja::Bounds;
     fn d(x:usize,y:usize)->Detection{Detection{center:Point::new(x as f32,y as f32),area:100,min:(x,y),max:(x,y)}}
-    #[test]fn overlapping_drones_keep_identity_and_history(){
+    #[test]fn meeting_drones_keep_order_and_history(){
         let mut l=Level::default();
         let mut s=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],..Scene::default()};
         for i in 0..3{l.update(&s,i as f64*0.1,1.);}
@@ -256,7 +286,7 @@ mod tests{
         assert_eq!(l.drones[0].patrol.sample_count(),count);
         s.drones=vec![d(48,100),d(72,100)];l.update(&s,0.9,1.);
         assert_eq!(l.drones.iter().map(|d|d.id).collect::<Vec<_>>(),ids);
-        assert!(l.drones[0].position.x>l.drones[1].position.x);
+        assert!(l.drones[0].position.x<l.drones[1].position.x);
         assert!(l.drones[0].patrol.sample_count()>count);
     }
     #[test]fn keeps_static_ids_and_suppresses_paused_motion(){

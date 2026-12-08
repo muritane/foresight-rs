@@ -60,6 +60,17 @@ impl PatrolGraph {
         }
         self.routes.push(Traversal{owner,period:p.period,visits});
     }
+    /// Display-only undirected segment owner sets. Reciprocal travel does
+    /// not create two lanes for the same unit. Keep actual graph unchanged.
+    pub fn shared_segments(&self)->BTreeMap<(NodeId,NodeId),BTreeSet<usize>>{
+        let mut segments:BTreeMap<(NodeId,NodeId),BTreeSet<usize>>=BTreeMap::new();
+        for e in self.edges.values(){
+            if e.from==e.to{continue;}
+            let key=if e.from<e.to{(e.from,e.to)}else{(e.to,e.from)};
+            segments.entry(key).or_default().extend(e.owners.iter().map(|r|r.unit));
+        }
+        segments
+    }
     pub fn from_level(level:&Level,spacing:f32)->Self{
         let mut graph=Self::new(spacing);
         for d in &level.drones{for (pattern,p) in d.patrol.patterns.iter().enumerate(){

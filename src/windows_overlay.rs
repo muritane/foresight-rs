@@ -211,21 +211,46 @@ fn draw_box(dc:HDC,p:Point,w:f32,h:f32,color:u32){
     let c=Point::new(p.x+w/2.,p.y+h/2.);let d=Point::new(p.x-w/2.,p.y+h/2.);
     for (a,b) in [(a,b),(b,c),(c,d),(d,a)]{line(dc,a,b,color,2);}
 }
+fn unit_color(id:usize)->u32{
+    const COLORS:[u32;10]=[0x00ffca28,0x0052d860,0x00d88cdb,0x0020aaff,0x00ff8888,0x0080e8ff,0x00ad75ff,0x00f0e090,0x009be5a0,0x00e0a0f0];
+    COLORS[id%COLORS.len()]
+}
 fn draw_patrol_graph(dc:HDC,graph:&foresight_rs::spatial_graph::PatrolGraph){
-    for edge in graph.edges.values(){
-        if edge.from==edge.to{continue;}
-        let a=graph.grid.position(edge.from);let b=graph.grid.position(edge.to);
-        let color=if edge.owners.len()>1{0x00ff88ff}else{0x009bca55};
-        line(dc,a,b,color,1);
-        // Direction ticks are staggered so reciprocal edges remain legible.
+    let mut labeled=std::collections::BTreeSet::new();
+    for ((a,b),owners) in graph.shared_segments(){
+        let a=graph.grid.position(a);let b=graph.grid.position(b);
         let dx=b.x-a.x;let dy=b.y-a.y;let len=dx.hypot(dy);
-        if len>=8.{
-            let p=Point::new(a.x+dx*0.65,a.y+dy*0.65);
-            let q=Point::new(p.x-dx/len*3.+dy/len*2.,p.y-dy/len*3.-dx/len*2.);
-            line(dc,q,p,color,1);
+        if len<0.1{continue;}
+        let nx= -dy/len;let ny=dx/len;
+        for (i,id) in owners.iter().enumerate(){
+            let offset=(i as f32-(owners.len()-1) as f32*0.5)*3.;
+            let p=Point::new(a.x+nx*offset,a.y+ny*offset);
+            let q=Point::new(b.x+nx*offset,b.y+ny*offset);
+            line(dc,p,q,unit_color(*id),2);
+            if labeled.insert(*id){label(dc,p.x as i32+4,p.y as i32-12,&format!("D{}",id),unit_color(*id));}
         }
     }
-    for &node in &graph.nodes{ring(dc,graph.grid.position(node),2.5,0x009bca55,1);}
+    for &node in &graph.nodes{ring(dc,graph.grid.position(node),2.,0x009bca55,1);}
+}
+/// Spread labels, not positions, along a shared horizontal band. Leader
+/// lines show the true unit centers. Sorting by x reduces crossed leaders.
+fn label_units(dc:HDC,units:&[(usize,Point,String,u32)],scale:f32){
+    let mut ordered=units.to_vec();
+    ordered.sort_by(|a,b|a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)));
+    let mut end=0;
+    while end<ordered.len(){
+        let start=end;end+=1;
+        while end<ordered.len()&&(ordered[end].1.y-ordered[start].1.y).abs()<25.*scale{end+=1;}
+        let mut band=ordered[start..end].to_vec();
+        band.sort_by(|a,b|a.1.x.total_cmp(&b.1.x).then(a.0.cmp(&b.0)));
+        let mut last_x=f32::NEG_INFINITY;let mut row=0usize;
+        for (_,p,text,color) in band{
+            if p.x-last_x<110.*scale.max(0.7){row=(row+1)%8;}else{row=0;}
+            last_x=p.x;
+            let q=Point::new(p.x+5.,(p.y-25.-row as f32*16.).max(85.));
+            line(dc,p,q,color,1);label(dc,q.x as i32,q.y as i32,&text,color);
+        }
+    }
 }
 fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>){
     let left=24.;let right=(w-24).max(25) as f32;let y=(h-24).max(0) as f32;
@@ -255,15 +280,19 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
     let predicted=session.offset>0.;
     let heading=if predicted{"MODEL FORECAST - not actual gameplay"}else{"RECORDED MODEL STATE - live game behind overlay"};
     label(dc,12,12,&format!("{} | {:+.1}s | {}",heading,frame.time-session.anchor,frame.phase.name()),WHITE);
-    let mut unknown=0;
+    let mut unknown=0;let mut confirmed=0;let mut provisional=0;
+    let mut labels=Vec::new();
     for u in &frame.units{
         if let Some(p)=u.position{
-            let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Unknown=>0x00a0a0a0};
+            let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Provisional=>0x00d88cdb,Evidence::Unknown=>0x00a0a0a0};
             ring(dc,p,(spec.drone_body*scale).max(4.),color,2);
             ring(dc,p,(spec.drone_clearance*scale).max(7.),color,1);
-            label(dc,p.x as i32+8,p.y as i32-25,&format!("D{}",u.id),color);
+            if u.evidence==Evidence::Forecast{confirmed+=1;}
+            if u.evidence==Evidence::Provisional{provisional+=1;}
+            labels.push((u.id,p,format!("D{}{}",u.id,if u.evidence==Evidence::Provisional{" ?"}else{""}),color));
         }else{unknown+=1;}
     }
+    label_units(dc,&labels,scale);
     for o in frame.objects.iter().filter(|o|!o.collected){
         match o.kind{
             Kind::Gold=>ring(dc,o.position,(spec.gold_marker*scale).max(3.),GOLD,1),
@@ -273,14 +302,14 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
         }
     }
     if let Some(p)=frame.ninja{ring(dc,p,16.*scale,WHITE,2);}
-    label(dc,12,31,&format!("{} of {} drones located | {} unknown | {}",frame.units.len()-unknown,frame.units.len(),unknown,
-        if predicted{"player and future collection not simulated"}else{"stored observations and explicitly estimated occlusions"}),WHITE);
+    label(dc,12,31,&format!("{} of {} located | {} periodic | {} provisional | {} unknown",frame.units.len()-unknown,frame.units.len(),confirmed,provisional,unknown),WHITE);
+    if predicted{label(dc,12,50,if frame.phase!=Phase::Running{"Game not running at anchor: capture a running attempt with T."}else{"Orange = periodic forecast | purple ? = encounter simulation | no player forecast"},WHITE);}
 }
 
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.7 | focus Flash Player, then wait for calibration.");
+    println!("Foresight N v0.8 | focus Flash Player, then wait for calibration.");
     println!("T timeline | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
     let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME];
     let mut old_keys=[false;18];
@@ -304,7 +333,7 @@ pub fn run()->Result<(),String>{
     let mut graph_display=false;
     let mut graph=foresight_rs::spatial_graph::PatrolGraph::new(12.);
     let mut graph_update=f64::NEG_INFINITY;
-    let cache_path=std::path::Path::new("foresight-patrols-v2.json");
+    let cache_path=std::path::Path::new("foresight-patrols-v3.json");
     let (mut cache,cache_writable)=match foresight_rs::patrol_store::Cache::load(cache_path){
         Ok(c)=>(c,true),Err(e)=>{eprintln!("Patrol cache unavailable: {e}; disk writes disabled.");(foresight_rs::patrol_store::Cache::default(),false)}
     };
@@ -433,7 +462,7 @@ pub fn run()->Result<(),String>{
         if pressed[13]{
             if session.is_some(){session=None;session_graph=None;}
             else{
-                session=history.freeze(&level,now,terrain.as_ref());
+                session=history.freeze_scaled(&level,now,terrain.as_ref(),scale);
                 if session.is_some(){session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
             }
         }
@@ -499,7 +528,7 @@ pub fn run()->Result<(),String>{
         if patrol_display>0{
             for d in &level.drones{
                 for (i,p) in d.patrol.patterns.iter().enumerate(){
-                    let color=if d.patrol.active_index()==Some(i){0x0076df46}else{0x00a5a58a};
+                    let color=if d.patrol.active_index()==Some(i){unit_color(d.id)}else{0x00a5a58a};
                     for pair in p.polyline.windows(2){line(dc,pair[0],pair[1],color,2);}
                 }
                 if patrol_display==2{
@@ -517,12 +546,13 @@ pub fn run()->Result<(),String>{
                 }
             }
         }
+        let mut labels=Vec::new();
         for d in &level.drones{
             if !d.visible{
                 if d.occluded&&level.phase==Phase::Running{
                     let p=d.association_position(now);
                     ring(dc,p,(spec.drone_body*scale).max(4.),0x00a0a0a0,1);
-                    label(dc,p.x as i32+8,p.y as i32-25,&format!("D{} overlap?",d.id),0x00a0a0a0);
+                    labels.push((d.id,p,format!("D{} overlap?",d.id),0x00a0a0a0));
                 }
                 continue;
             }
@@ -533,7 +563,7 @@ pub fn run()->Result<(),String>{
                 format!("D{} / {:.1}s",d.id,loop_model.period)
             }else if !d.patrol.patterns.is_empty(){format!("D{} / syncing",d.id)}
             else{format!("D{} / learning {:.1}s",d.id,d.patrol.observed_seconds())};
-            label(dc,p.x as i32+8,p.y as i32-25,&status,CYAN);
+            labels.push((d.id,p,status,unit_color(d.id)));
             if level.phase==Phase::Running{
                 let future=d.patrol.future_polyline(now,0.8,16);
                 if future.len()>1{
@@ -554,6 +584,7 @@ pub fn run()->Result<(),String>{
                 }
             }
         }
+        label_units(dc,&labels,scale);
         if let Some(p)=level.ninja{
             ring(dc,p,(16.*scale).max(5.),WHITE,2);
             label(dc,p.x as i32+12,p.y as i32-15,"NINJA?",WHITE);

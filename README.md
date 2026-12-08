@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.8.0 — encounter-aware tracking, shared lanes and provisional timeline
+
+The reported N drones reverse on head-on encounters. The new approximate profile uses a 28-reference-pixel contact spacing, opposite-direction and collinearity tests, and substeps to predict pair reversals. Perpendicular crossings are not treated as head-on collisions. Association favors the reflected position when a meeting is predicted and reduces the old continuation bias. Fixed IDs and missing-observation handling remain. Contact spacing, turning dynamics and dense simultaneous impacts are not verified engine physics.
+
+T now includes provisional future states from recent measured velocities even when no patrol is confirmed. Orange denotes synchronized periodic predictions; purple question-mark markers denote provisional group simulation. Wall response is approximate; unknown tracks are still unknown, and a waiting/dead anchor does not simulate a hypothetical restart. The five-second forecast is frozen at T; leave and reenter T for a new anchor. The HUD explains forecast coverage.
+
+G shows shared confirmed graph segments as individual parallel colored lanes per unit, merging reciprocal directions for display only. Real coordinates are unchanged. Unit labels use leader lines and staggered rows to reduce overlap in live and inspection views. F2 still controls ordinary traces. Previous cache v2 may contain pass-through identity errors, so v0.8 uses foresight-patrols-v3.json without deleting older files. Relearn on a fresh level.
+
 ## v0.7.0 — time inspection and shared patrol graph
 
 Press **T** to freeze an inspection anchor from the currently calibrated model. The live game and tracker continue; this does not pause or rewind Flash. The lower timeline shows up to 30 seconds of in-memory recorded model states and five seconds of frozen forecasts. Hold Ctrl and move the cursor along the bottom bar (no click required), or use [ and ] to step by 0.1 seconds. Home returns to the anchor; T exits inspection. Past observations are snapshots, not recorded video; gaps are explicitly unknown. Future positions are generated only from currently visible, phase-synchronized patrols and stop at detected solid cells. Future player movement, collection, exit activation and other interactions are not simulated. Gray marks estimated occlusion; cyan marks observed drone positions; orange marks model forecasts. Recalibration clears the timeline. No timeline data is stored on disk.

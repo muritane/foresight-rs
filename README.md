@@ -2,6 +2,12 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.10.0 — drone heading and independent post-death learning
+
+The centered death dialog no longer calls stop on drones. Player state and drone-world movement are independent. Drones are tracked while their observed centers continue moving even after death. In a genuinely still world, duplicate time samples are suppressed after a short grace period. A new attempt or lost capture still breaks timing continuity. The opening is checkpointed at death and continues extending during visible post-death movement until a restart or capture interruption. T while waiting is restart preview; Shift+T captures a live timeline including moving drones behind the death dialog.
+
+The detector extracts the isolated dark internal dot inside each cyan drone body (not the outer outline). White arrows display observed facing; the HUD reports heading coverage. The dot is a direction cue, not a unique identifier. Association combines position, reflected velocity, observed facing, and an order-preserving constraint for nearby, approximately collinear drones with horizontal or vertical motion. On a suspected impossible crossing, assignments are corrected if both alternatives are valid or withheld. This assumes same-corridor units bounce rather than pass through each other; diagonal encounters and long occlusions remain uncertain. Previous pass-through cache entries can contain swapped IDs, so the new cache is foresight-patrols-v4.json; older files remain untouched.
+
 ## v0.9.0 — restart-relative learning and opportunity preview
 
 Patrol learning no longer loses all evidence on death. A separate per-drone recording captures measured positions relative to the first nonmodal frame of a restart. On death, the longest compatible opening is retained, including incomplete routes, and stored with the existing level cache. Shorter repeated attempts do not fabricate additional cycles; longer attempts extend the available evidence if the first second agrees. Missing samples remain gaps; focus loss archives the valid measured opening and ends the attempt without stitching later observations to it. The restart clock is an observation estimate, not the Flash simulation clock. Begin with a visible restart dialog and at least one active attempt. Old v3 cache files remain readable (optional new recording field).

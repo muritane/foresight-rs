@@ -22,7 +22,7 @@ impl Frame{
     pub fn observed(level:&Level,now:f64)->Self{
         let units=level.drones.iter().map(|d|{
             let (position,evidence)=if d.visible{(Some(d.position),Evidence::Observed)}
-                else if d.occluded&&level.phase==Phase::Running{(Some(d.association_position(now)),Evidence::Coasting)}
+                else if d.occluded&&(level.phase==Phase::Running||level.world_moving){(Some(d.association_position(now)),Evidence::Coasting)}
                 else{(None,Evidence::Unknown)};
             UnitState{id:d.id,position,evidence}
         }).collect();
@@ -50,13 +50,17 @@ impl History{
     pub fn freeze_scaled(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Option<Session>{
         if !level.locked||!now.is_finite(){return None;}
         if level.phase==Phase::Waiting{return Some(restart_session(level,now,terrain,scale));}
+        self.freeze_live(level,now,terrain,scale)
+    }
+    pub fn freeze_live(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Option<Session>{
+        if !level.locked||!now.is_finite(){return None;}
         let anchor=Frame::observed(level,now);
         let mut history:Vec<_>=self.frames.iter().filter(|f|f.time<=now&&now-f.time<=PAST).cloned().collect();
         if history.last().is_some_and(|f|(f.time-now).abs()<1e-6){history.pop();}
         history.push(anchor.clone());
         let mut future=Vec::new();
         let scale=scale.max(0.15);
-        let running=level.phase==Phase::Running;
+        let running=level.phase==Phase::Running||level.world_moving;
         let mut previous:Vec<_>=anchor.units.iter().map(|d|d.position).collect();
         let mut periodic:Vec<_>=level.drones.iter().map(|d|
             running&&d.visible&&d.patrol.predict(now,0.).is_some()).collect();

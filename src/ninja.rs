@@ -30,6 +30,8 @@ impl Default for NinjaSpec {
 #[derive(Debug,Default)]
 pub struct Scene {
     pub drones:Vec<Detection>,pub gold:Vec<Detection>,pub mines:Vec<Detection>,
+    /// Parallel to drones; None means the internal dot was ambiguous.
+    pub drone_headings:Vec<Option<Point>>,
     pub doors:Vec<Detection>,pub switches:Vec<Detection>,
     pub ninja_candidates:Vec<Point>,pub dialog:Option<Bounds>,
 }
@@ -99,6 +101,25 @@ fn switch_interior(d:&Detection,w:usize,rgb:&[u8])->bool{
     let (r,g,b)=(rgb[i] as i32,rgb[i+1] as i32,rgb[i+2] as i32);
     r>=70&&r<=190&&g-r>=8&&g-r<=50&&b-g>=12&&b-g<=65
 }
+/// Detect an isolated dark round component inside the cyan body. The outer
+/// octagonal outline is deliberately excluded. Normalize and snap near-axis
+/// headings to avoid a one-pixel vertical bias in horizontal sprites.
+pub fn dot_heading(body:&Detection,dark_components:&[Detection])->Option<Point>{
+    let p=center(body);let (w,h)=size(body);let span=w.min(h);
+    let mut candidates=dark_components.iter().filter_map(|d|{
+        if d.min.0<=body.min.0||d.min.1<=body.min.1||d.max.0>=body.max.0||d.max.1>=body.max.1{return None;}
+        let (a,b)=size(d);let q=center(d);
+        if a<span*0.10||b<span*0.10||a>span*0.42||b>span*0.42||a/b<0.6||a/b>1.65|| (d.area as f32)<a*b*0.45{return None;}
+        let x=q.x-p.x;let y=q.y-p.y;let len=x.hypot(y);
+        if len<span*0.12||len>span*0.43{return None;}
+        let dir=if x.abs()>2.5*y.abs(){Point::new(x.signum(),0.)}
+            else if y.abs()>2.5*x.abs(){Point::new(0.,y.signum())}
+            else{Point::new(x/len,y/len)};
+        Some(dir)
+    });
+    let dir=candidates.next()?;
+    if candidates.next().is_some(){None}else{Some(dir)}
+}
 pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())
         ||!scale.is_finite()||scale<=0. {return Scene::default();}
@@ -111,6 +132,8 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     let gold=components([220,175,25],45).into_iter()
         .filter(|d|usable(d)&&sized(d,s,7.,17.,0.62)).collect();
     let darks=components([45,45,45],45);
+    let dots=components([0,0,0],60);
+    let drone_headings=drones.iter().map(|d|dot_heading(d,&dots)).collect();
     let mines=components([10,10,10],20).into_iter()
         .filter(|d|usable(d)&&sized(d,s,5.,12.,0.45)&&red_near(center(d),w,h,rgb,s)
             && !drones.iter().any(|a|center(a).distance(center(d))<25.*s)).collect();
@@ -137,7 +160,7 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
             ||switches.iter().any(|x|center(x).distance(p)<18.*s){continue;}
         ninja_candidates.push(p);
     }
-    Scene{drones,gold,mines,doors,switches,ninja_candidates,dialog:modal}
+    Scene{drones,drone_headings,gold,mines,doors,switches,ninja_candidates,dialog:modal}
 }
 pub fn nearest_gold(scene:&Scene,from:Point,within:f32)->Option<Point>{
     scene.gold.iter().map(center).filter(|p|p.distance(from)<=within)
@@ -147,6 +170,13 @@ pub fn nearest_gold(scene:&Scene,from:Point,within:f32)->Option<Point>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn internal_dot_gives_direction(){
+        let body=Detection{center:Point::new(14.,14.),area:650,min:(0,0),max:(27,28)};
+        let dot=|x:usize|Detection{center:Point::new(x as f32+3.5,15.),area:44,min:(x,12),max:(x+7,18)};
+        assert_eq!(dot_heading(&body,&[dot(18)]),Some(Point::new(1.,0.)));
+        assert_eq!(dot_heading(&body,&[dot(2)]),Some(Point::new(-1.,0.)));
+        assert!(dot_heading(&body,&[dot(2),dot(18)]).is_none());
+    }
     #[test] fn strict_shapes_and_dialog(){
         let(w,h)=(500,250);let mut rgb=vec![203u8;w*h*3];
         let mut rect=|x:usize,y:usize,a:usize,b:usize,c:[u8;3]|{

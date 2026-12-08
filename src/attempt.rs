@@ -15,8 +15,15 @@ impl AttemptMemory{
         self.current.push(Sample{time,position});
     }
     pub fn duration(&self)->f64{self.best.last().map_or(0.,|s|s.time)}
+    pub fn checkpoint(&mut self,scale:f32){
+        let candidate=self.current.clone();
+        self.consider(candidate,scale);
+    }
     pub fn finish(&mut self,scale:f32){
         let candidate=std::mem::take(&mut self.current);
+        self.consider(candidate,scale);
+    }
+    fn consider(&mut self,candidate:Vec<Sample>,scale:f32){
         if candidate.len()<3||candidate[0].time>0.3{return;}
         if self.best.is_empty(){self.best=candidate;return;}
         if candidate.last().unwrap().time<=self.duration(){return;}

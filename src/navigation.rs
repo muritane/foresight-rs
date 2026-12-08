@@ -12,7 +12,7 @@ impl Grid {
     fn index(&self,c:Cell)->Option<usize>{ if c.0<self.width&&c.1<self.height {Some(c.1*self.width+c.0)}else{None} }
     pub fn set(&mut self,c:Cell,cost:Option<u32>)->bool {if let Some(i)=self.index(c){self.costs[i]=cost.map(|v|v.max(1));true}else{false}}
     pub fn cost(&self,c:Cell)->Option<u32>{ self.index(c).and_then(|i|self.costs[i]) }
-    fn neighbors(&self,(x,y):Cell)->impl Iterator<Item=Cell> {
+    fn neighbors(&self,(x,y):Cell)->impl Iterator<Item=Cell> + '_ {
         [x.checked_sub(1).map(|a|(a,y)),x.checked_add(1).map(|a|(a,y)),y.checked_sub(1).map(|a|(x,a)),y.checked_add(1).map(|a|(x,a))].into_iter().flatten().filter(|&c|self.cost(c).is_some())
     }
     pub fn route(&self,start:Cell,goal:Cell)->Option<Vec<Cell>> {

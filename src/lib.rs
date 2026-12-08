@@ -10,3 +10,6 @@ impl Point {
     pub fn distance(self, other: Self) -> f32 { (self.x-other.x).hypot(self.y-other.y) }
     pub fn finite(self) -> bool { self.x.is_finite() && self.y.is_finite() }
 }
+
+pub mod ninja;
+pub mod tracking;

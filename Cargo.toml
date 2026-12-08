@@ -1,8 +1,19 @@
 [package]
 name = "foresight-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Reusable visual tracking, prediction and navigation guidance"
 
+[features]
+default = []
+lab = ["dep:macroquad"]
+
 [dependencies]
-macroquad = "0.4"
+macroquad = { version = "0.4", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3.9", features = ["winuser", "wingdi", "libloaderapi"] }
+
+[[example]]
+name = "lab"
+required-features = ["lab"]

@@ -1,32 +1,51 @@
 # Foresight
 
-A modular Rust framework for visual tracking, motion prediction, spatial analysis and navigation overlays. Inspired by the observation-driven prediction in [tank-rust](https://github.com/muritane/tank-rust) and the contextual blue navigation guide in Dead Space.
+A modular Rust framework for visual tracking, motion prediction, spatial analysis and navigation overlays. Inspired by [tank-rust](https://github.com/muritane/tank-rust) and the contextual blue guide in Dead Space.
 
-## v0.1.0 — navigation laboratory
+## v0.2.0 — N: The Way of the Ninja (Windows)
+
+1. Launch the original N SWF in Adobe Flash Player (windowed or maximized, not exclusive fullscreen).
+2. Open a terminal in this repository and run:
+
+   ```sh
+   cargo run --release
+   ```
+
+3. Focus the game window. Foresight automatically attaches to titles containing Flash Player, Way of the Ninja or Ruffle. If it does not attach, press F10 while the desired game window is focused.
+4. You should see a transparent overlay above the real game: gold rings around gold, cyan rings around cyan drones, red estimated danger rings around mines, and orange short-term velocity arrows on moving drones.
+
+The overlay does not take keyboard focus or inject game input. It hides when the attached game loses focus. It observes visible client-area pixels via Windows GDI desktop capture, not Flash internals. Keep the game client fully on screen. Hardware-accelerated or protected surfaces may not capture correctly; this is a first compatibility prototype for the standalone Flash player.
+
+### Controls
+
+| Key | Action |
+|---|---|
+| F5 / F6 | Decrease / increase detection size scale |
+| F7 | Set manual guide origin at cursor (e.g. ninja's position) |
+| F8 | Set target at cursor; snap to nearby detected gold |
+| X | Toggle the blue guide |
+| F9 | Hide/show overlay |
+| F10 | Attach the currently focused window |
+| F12 | Exit Foresight |
+
+F7 and F8 produce a **straight bearing guide**, not a physically feasible platformer route. The origin is manual, not a tracked ninja. The first detector profile is tuned to the supplied N screenshot (cyan octagonal drones, gold squares, dark mine centers with red surroundings). Not all N enemy types or skins are recognized. Radii are approximate visual indicators, not verified collision/explosion/collection sizes. The motion arrows extrapolate observed motion by 0.35 seconds; they do not simulate drone turns or obstacle collisions.
+
+### Development
 
 ```sh
-cargo run --release
 cargo test
+cargo check --all-targets
+cargo run --example lab --features lab
 ```
 
-The standalone Macroquad demonstration uses a synthetic scene. Click a reachable destination, move with arrow keys, and press X to show or hide the cyan navigation route. It replans around walls and penalizes an illustrative red hazard region. An orange moving object is detected from synthetic RGB frames and its estimated trajectory is displayed.
+The previous synthetic laboratory is retained as an optional example; it is no longer the default executable. The portable core remains independent of Win32 and the demo renderer.
 
-## Reusable library
+- vision: RGB connected-component detection and detector interface.
+- ninja: screenshot-derived object classification and gold target selection.
+- tracking: nearest-neighbor association, persistent IDs and short observation expiry.
+- motion: velocity smoothing, heuristic confidence decay and acceleration-based prediction.
+- geometry: circle containment and segment intersection.
+- navigation: weighted A* on a four-neighbor grid.
+- windows_overlay: Windows capture and click-through rendering.
 
-- `vision`: RGB connected-component detection and detector interface for future templates and learned models.
-- `motion`: timestamped observations, velocity smoothing, heuristic confidence decay and acceleration-based trajectories with caller-supplied collision checks.
-- `geometry`: circle containment and segment intersection, suitable for configured blast or collection radii.
-- `navigation`: weighted A* on a four-neighbor occupancy grid, returning no route when blocked.
-
-The library does not depend on the demo renderer. The same prediction algorithms can consume detections from game capture, recorded frames or direct simulation telemetry. Coordinates are scene pixels and time is seconds. The demonstration uses a coarse RGB grid to make tracking uncertainty visible.
-
-## Roadmap
-
-1. Windows window capture and click-through transparent overlay; capture/overlay coordinates must be calibrated for DPI and letterboxing.
-2. Configurable game profiles: object classes, color/template detectors, approximate radii and movement models.
-3. Multi-object association with persistent IDs, missed detections and uncertainty envelopes.
-4. Goal selection from detected objects, weighted route replanning and animated route guidance.
-5. Platformer movement graph: walk, jump, wall-jump and fall edges, with trajectory validation for N: The Way of the Ninja.
-6. Recorded-frame fixtures and quantitative prediction validation.
-
-This version is a standalone prototype, not a live game overlay. It does not read process memory, inject code or send inputs to other applications. Routes and hazard regions are estimates, not guarantees. The current top-down planner cannot establish physically feasible platformer jumps or predict hidden game state. Hazard costs are soft penalties, not hard safety boundaries.
+Next: validate capture and alignment on real installations, add player tracking, learn terrain geometry, and implement a platformer movement graph with jump/fall/wall-jump edges for reachable collectible routes. No process memory reads or game input automation.

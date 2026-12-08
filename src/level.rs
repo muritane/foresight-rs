@@ -82,7 +82,7 @@ impl Level {
         self.absent_dialog=0;self.last_time=None;self.ninja=None;
         for d in &mut self.drones{d.stop();d.visible=false;}
     }
-    pub fn seed_ninja(&mut self,p:Point){self.ninja=Some(p);if self.spawn.is_none(){self.spawn=Some(p);}}
+    pub fn seed_ninja(&mut self,p:Point){self.ninja=Some(p);}
     pub fn update(&mut self,scene:&Scene,now:f64,s:f32){
         if !now.is_finite(){return;}
         let dt=self.last_time.map_or(0.0,|t|now-t);

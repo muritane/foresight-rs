@@ -82,7 +82,7 @@ fn red_near(p:Point,w:usize,h:usize,rgb:&[u8],s:f32)->bool{
         for xx in x.saturating_sub(r)..=x.saturating_add(r).min(w-1){
             let i=(yy*w+xx)*3;let (a,b,c)=(rgb[i] as i32,rgb[i+1] as i32,rgb[i+2] as i32);
             if a>45&&a-b>35&&a-c>12 {
-                quadrants[usize::from(xx>=x)+2*usize::from(yy>=y)]+=1;
+                quadrants[(xx>=x) as usize+2*(yy>=y) as usize]+=1;
             }
         }
     }
@@ -93,6 +93,11 @@ fn gray_interior(d:&Detection,w:usize,rgb:&[u8])->bool{
     let p=center(d);let i=(p.y as usize*w+p.x as usize)*3;
     let c=&rgb[i..i+3];
     c[0]>=100&&c[0]<=215&&c[0].abs_diff(c[1])<24&&c[1].abs_diff(c[2])<28
+}
+fn switch_interior(d:&Detection,w:usize,rgb:&[u8])->bool{
+    let p=center(d);let i=(p.y as usize*w+p.x as usize)*3;
+    let (r,g,b)=(rgb[i] as i32,rgb[i+1] as i32,rgb[i+2] as i32);
+    r>=70&&r<=190&&g-r>=8&&g-r<=50&&b-g>=12&&b-g<=65
 }
 pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())
@@ -117,8 +122,8 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     let switches:Vec<_>=darks.iter().copied().filter(|d|{
         let(a,b)=size(d);
         usable(d)&&a>=13.*s&&a<=26.*s&&b>=7.*s&&b<=17.*s&&a/b>=1.25
-            &&a/b<=2.4&&d.area as f32>=a*b*0.12&&d.area as f32<=a*b*0.65
-            &&gray_interior(d,w,rgb)&&!drones.iter().any(|x|center(x).distance(center(d))<25.*s)
+            &&a/b<=2.4&&d.area as f32>=a*b*0.12&&(d.area as f32)<=a*b*0.65
+            &&switch_interior(d,w,rgb)&&!drones.iter().any(|x|center(x).distance(center(d))<25.*s)
     }).collect();
     // Black stick-figure heuristic. Reject HUD, dialog, terrain-sized components
     // and known objects. Ambiguous detections are deliberately not selected.

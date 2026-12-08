@@ -306,7 +306,11 @@ pub fn run()->Result<(),String>{
         // it does not establish a permanent mouse-coordinate origin.
         if pressed[4]{
             if let Some(p)=cursor(x,y,w,h){
-                level.seed_ninja(p);
+                if let Some(candidate)=scene.ninja_candidates.iter().copied()
+                    .filter(|c|c.distance(p)<45.*scale)
+                    .min_by(|a,b|a.distance(p).total_cmp(&b.distance(p))){
+                    level.seed_ninja(candidate);
+                }else{println!("No black ninja candidate near cursor.");}
             }
         }
         level.update(&scene,now,scale);

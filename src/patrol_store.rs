@@ -179,6 +179,20 @@ impl Cache{
         assert_eq!(b.drones[0].patrol.coverage.edges.len(),1);
         assert!(b.drones[0].patrol.patterns.is_empty());
     }
+    #[test]fn verified_restore_uses_opening_positions_not_vector_order(){
+        let mut a=level();let mut second=Drone::new(5,Point::new(160.,80.));
+        a.drones[0].initial_heading=Some(Point::new(1.,0.));
+        second.initial_heading=Some(Point::new(-1.,0.));a.drones.push(second);
+        let mut c=Cache::default();assert!(c.remember(&a,1920,704,1.));
+        let mut b=level();b.drones[0].patrol.patterns.clear();b.drones.push(Drone::new(5,Point::new(160.,80.)));
+        b.drones.reverse();b.seed_verified=true;
+        b.drones[1].position.x+=5.;
+        assert_eq!(c.restore(&mut b,1920,704,1.),1);
+        assert_eq!(b.drones[1].id,4);
+        assert!(b.drones[1].visible);
+        assert_eq!(b.drones[1].position,Point::new(35.,80.));
+        assert_eq!(b.drones[1].patrol.patterns.len(),1);
+    }
     #[test]fn json_roundtrip(){
         let mut c=Cache::default();c.remember(&level(),1920,704,1.);
         let bytes=serde_json::to_vec(&c).unwrap();

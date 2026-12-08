@@ -36,10 +36,10 @@ pub fn formation(scene:&Scene)->Vec<(Point,Option<Point>)>{
 impl Bootstrap{
     pub fn status(&self)->&'static str{
         if self.opening.is_some(){"VERIFYING opening formation"}
-        else if self.rejected{"RESTART NOT VERIFIED - return to dialog and try again"}
         else if self.waiting&&self.pending.is_some(){"JUMP seen - awaiting reset frame"}
         else if self.waiting&&self.expected>0{"READY - press your configured JUMP key"}
         else if self.waiting{"Observing dialog / unit inventory"}
+        else if self.rejected{"RESTART NOT VERIFIED - return to dialog and try again"}
         else if self.seeded{"SEEDED - persistent opening IDs"}
         else{"BOOTSTRAP - start from the restart dialog"}
     }
@@ -53,14 +53,17 @@ impl Bootstrap{
             if !self.waiting{
                 self.pending=None;self.opening=None;self.last_count=0;self.count_streak=0;self.expected=0;
             }
-            self.waiting=true;self.rejected=false;
+            // A modal that returns before validation means the opening
+            // was interrupted. Require a new key edge for the next attempt.
+            if self.opening.take().is_some(){self.pending=None;self.rejected=true;if self.seeded{l.suspend();}}
+            self.waiting=true;
             let count=scene.drones.len();
             if count==self.last_count{self.count_streak=self.count_streak.saturating_add(1);}
             else{self.last_count=count;self.count_streak=1;}
             if self.count_streak>=3{self.expected=self.expected.max(count);}
             if self.pending.is_some_and(|t|now-t>0.7){self.pending=None;}
             // Death does not interrupt learning of already seeded identities.
-            if self.seeded{l.update(scene,now,s);}else{l.phase=Phase::Waiting;l.raw_drone_count=count;}
+            if self.seeded&&!self.rejected{l.update(scene,now,s);}else{l.phase=Phase::Waiting;l.raw_drone_count=count;}
             return Event::None;
         }
         if !self.waiting{
@@ -129,6 +132,25 @@ impl Bootstrap{
         b.update(&mut l,&scene(true,40),1.1,1.,None);
         assert_eq!(b.update(&mut l,&scene(false,20),1.2,1.,None),Event::Rejected);
         assert!(!l.locked);
+    }
+    #[test]fn ordinary_jump_does_not_reset_and_bad_opening_does_not_relabel(){
+        let mut b=Bootstrap::default();let mut l=Level::default();
+        for i in 0..3{b.update(&mut l,&scene(true,40),i as f64*0.1,1.,None);}
+        b.update(&mut l,&scene(false,20),0.3,1.,Some(0.29));
+        assert_eq!(b.update(&mut l,&scene(false,23),0.4,1.,None),Event::Seeded);
+        b.update(&mut l,&scene(false,26),0.5,1.,Some(0.49));
+        assert_eq!(l.restart_count,1);
+        for i in 6..9{b.update(&mut l,&scene(true,30),i as f64*0.1,1.,None);}
+        b.update(&mut l,&scene(false,80),0.9,1.,Some(0.89));
+        assert_eq!(b.update(&mut l,&scene(false,83),1.,1.,None),Event::Rejected);
+        assert_eq!(l.restart_count,1);
+        let old=l.drones[0].position;
+        for i in 11..15{b.update(&mut l,&scene(true,80+i),i as f64*0.1,1.,None);}
+        assert_eq!(l.drones[0].position,old);
+        assert!(!b.ready());
+        b.update(&mut l,&scene(false,20),1.5,1.,Some(1.49));
+        assert_eq!(b.update(&mut l,&scene(false,23),1.6,1.,None),Event::Resynced);
+        assert_eq!(l.restart_count,2);
     }
     #[test]fn incomplete_formation_rejected(){
         let mut b=Bootstrap::default();let mut l=Level::default();

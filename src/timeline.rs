@@ -112,6 +112,8 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
             let mut evidence=Evidence::Unknown;let mut position=None;
             if let Some(p)=d.attempts.position(t){
                 position=Some(p);evidence=Evidence::Replay;
+            }else if k==0&&level.seed_verified{
+                position=Some(d.initial);evidence=Evidence::Replay;
             }else if t>d.attempts.duration()&&!d.attempts.best.is_empty()&&!exhausted[i]{
                 let end=d.attempts.duration();
                 position=alignments[i].predict(end,t-end);

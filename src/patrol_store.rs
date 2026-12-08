@@ -28,7 +28,7 @@ fn valid_pattern(p:&Patrol)->bool{
 }
 fn valid_entry(e:&Entry)->bool{
     e.width>0&&e.height>0&&e.scale.is_finite()&&e.scale>0.
-        &&(3..=4096).contains(&e.landmarks.len())&&e.landmarks.iter().all(|l|l.position.finite())
+        &&(1..=4096).contains(&e.landmarks.len())&&e.landmarks.iter().all(|l|l.position.finite())
         &&e.drones.len()<=128&&e.drones.iter().all(|d|d.id>0&&d.initial.finite()
             &&d.patterns.len()<=4&&d.patterns.iter().all(valid_pattern)
             &&d.coverage.valid()&&d.attempt.len()<=800&&d.attempt.iter().all(|s|s.time.is_finite()&&(0. ..=60.).contains(&s.time)&&s.position.finite())
@@ -65,6 +65,7 @@ fn visual_key(e:&Entry)->String{
         let k=match l.kind{Kind::Gold=>0,Kind::Mine=>1,Kind::Door=>2,Kind::Switch=>3};
         (k,(l.position.x/e.scale/8.).round() as i32,(l.position.y/e.scale/8.).round() as i32)
     }).collect();
+    rows.extend(e.drones.iter().map(|d|(4,(d.initial.x/e.scale/8.).round() as i32,(d.initial.y/e.scale/8.).round() as i32)));
     rows.sort_unstable();
     let mut hash=0xcbf29ce484222325u64;
     for n in [e.width,e.height,e.drones.len() as i32,rows.len() as i32].into_iter().chain(rows.into_iter().flat_map(|(a,b,c)|[a,b,c])){
@@ -215,6 +216,12 @@ impl Cache{
         assert!(b.drones[1].visible);
         assert_eq!(b.drones[1].position,Point::new(35.,80.));
         assert_eq!(b.drones[1].patrol.patterns.len(),1);
+    }
+    #[test]fn different_opening_formation_has_different_key(){
+        let mut a=level();let c=Cache::default();
+        let key=c.configuration_key(&a,1920,704,1.).unwrap();
+        a.drones[0].initial.x+=100.;
+        assert_ne!(key,c.configuration_key(&a,1920,704,1.).unwrap());
     }
     #[test]fn configuration_key_survives_tolerated_jitter(){
         let mut a=level();let mut c=Cache::default();

@@ -287,18 +287,19 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
     use foresight_rs::opportunity::{self,Status};
     let Some(frame)=s.frame()else{return;};
     let color=|status|match status{Status::Blocked=>RED,Status::Clear=>0x0052d860,Status::Tentative=>GOLD,Status::Unknown=>0x00808080};
+    let field=foresight_rs::player_plan::PointField::new(frame,t,scale,physics);
     // Coarse dot mask avoids painting opaque regions over gameplay.
     let step=(24.*scale).round().max(16.) as usize;
     for y in (90..(h-85).max(90) as usize).step_by(step){
         for x in (8..w.max(8) as usize).step_by(step){
             let p=Point::new(x as f32,y as f32);
-            let status=opportunity::at_with(frame,t,p,scale,physics);
+            let status=opportunity::status(field.risk(p));
             if matches!(status,Status::Clear|Status::Tentative){ring(dc,p,2.,color(status),1);}
         }
     }
     label(dc,12,69,"Areas: green = model-clear / amber = provisional / no dot = blocked or unknown",WHITE);
     if let Some(p)=probe{
-        let status=opportunity::at_with(frame,t,p,scale,physics);
+        let status=opportunity::status(field.risk(p));
         ring(dc,p,10.,color(status),2);
         label(dc,p.x as i32+12,p.y as i32+12,&format!("PROBE: {:?}",status),color(status));
         let windows=opportunity::windows_with(s.future_frames(),s.anchor,t,p,scale,physics);
@@ -376,7 +377,7 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
         for n in &path{for pair in n.trace.windows(2){line(dc,pair[0],pair[1],color(n.state.risk),2);}}
         if let Some(n)=path.last(){
             draw_player_box(dc,n,plan.physics,plan.scale,color(n.state.risk));
-            label(dc,n.state.p.x as i32+12,n.state.p.y as i32-20,&format!("NINJA model / {}",n.action.name()),color(n.state.risk));
+            label(dc,n.state.p.x as i32+12,n.state.p.y as i32-20,&format!("NINJA {:.1}s / {}",k as f64*foresight_rs::player_plan::DT,n.action.name()),color(n.state.risk));
             let stage=if plan.goals.is_none(){"local only: need one switch and one exit"}else{match n.state.stage{0=>"toward switch",1=>"switch reached; toward exit",_=>"candidate round trip found"}};
             label(dc,12,164,&format!("{} | {:?} | vx {:.0} vy {:.0} | {}",stage,n.state.risk,n.state.v.x,n.state.v.y,if n.state.grounded{"ground"}else if n.state.wall!=0{"wall"}else{"air"}),WHITE);
         }
@@ -391,6 +392,7 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
     label(dc,12,202,&format!("{} planner | {} cursor origin | {} follow | estimated physics / no inputs sent",keys.name(Action::PlayerPlan),keys.name(Action::PlanOrigin),keys.name(Action::PlanFollow)),WHITE);
     label(dc,12,221,&format!("{} debug | {} attempted / {} rejected / {} merged / {} pruned | red=contact, amber=clearance",keys.name(Action::PlanDebug),layer.attempted,layer.rejected,layer.merged,layer.pruned),WHITE);
     if plan.assumed_origin{label(dc,12,240,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
+    if let Some(n)=plan.terminal_rejections(){label(dc,12,259,&format!("No successor layer: {n} controls rejected (or completed)."),GOLD);}
     if let Some(p)=probe{
         let values=plan.at_probe(p);
         let left=24.;let right=(w-24).max(25) as f32;let y=(h-112).max(0) as f32;
@@ -420,7 +422,7 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
         if let Some(p)=u.position{
             let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Replay=>0x00d4b68a,Evidence::Provisional=>0x00d88cdb,Evidence::Unknown=>0x00a0a0a0};
             ring(dc,p,(spec.drone_body*scale).max(4.),color,2);
-            ring(dc,p,(spec.drone_clearance*scale).max(7.),color,1);
+            ring(dc,p,spec.drone_clearance*scale,color,1);
             if u.evidence==Evidence::Forecast{confirmed+=1;}
             if u.evidence==Evidence::Provisional{provisional+=1;}
             if u.evidence==Evidence::Replay{replay+=1;}
@@ -431,12 +433,12 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
     for o in frame.objects.iter().filter(|o|!o.collected){
         match o.kind{
             Kind::Gold=>ring(dc,o.position,(spec.gold_marker*scale).max(3.),GOLD,1),
-            Kind::Mine=>ring(dc,o.position,(spec.mine_clearance*scale).max(7.),RED,2),
+            Kind::Mine=>ring(dc,o.position,spec.mine_clearance*scale,RED,2),
             Kind::Door=>draw_box(dc,o.position,48.*scale,48.*scale,BLUE),
             Kind::Switch=>draw_box(dc,o.position,26.*scale,18.*scale,BLUE),
         }
     }
-    if let Some(p)=frame.ninja{ring(dc,p,16.*scale,WHITE,2);}
+    if let Some(p)=frame.ninja{ring(dc,p,2.,WHITE,2);}
     label(dc,12,31,&format!("{} of {} located | {} periodic | {} replay | {} provisional | {} unknown",frame.units.len()-unknown,frame.units.len(),confirmed,replay,provisional,unknown),WHITE);
     if predicted{label(dc,12,50,if session.restart{"R = prior attempt | purple ? = simulation | unknown if no opening recorded"}else if frame.phase!=Phase::Running&&confirmed+provisional==0{"No moving-world forecast at anchor."}else{"Orange = periodic forecast | purple ? = bounded route estimate | no player forecast"},WHITE);}
 }
@@ -700,7 +702,9 @@ pub fn run()->Result<(),String>{
                     println!("Profile settings: {} | Level settings: {}",foresight_rs::model_config::profile_path(root).display(),path.display());
                     model_key=Some(key);
                     match foresight_rs::model_config::Model::resolve(root,model_key.as_deref()){Ok(m)=>{effective=m;model_error=None;},Err(e)=>{effective=foresight_rs::model_config::Model::default();model_error=Some(e);}}
-                },Err(e)=>{model_key=None;effective=foresight_rs::model_config::Model::default();model_error=Some(e);}
+                },Err(e)=>{model_key=None;eprintln!("Level override not identified: {e}; using profile settings.");
+                    match foresight_rs::model_config::Model::resolve(root,None){Ok(m)=>{effective=m;model_error=None;},Err(e)=>{effective=foresight_rs::model_config::Model::default();model_error=Some(e);}}
+                }
             }
             if restored_count>0{println!("Restored {} drone models/recordings; synchronizing IDs.",restored_count);}
         }
@@ -814,7 +818,7 @@ pub fn run()->Result<(),String>{
                 Kind::Gold=>ring(dc,p,(spec.gold_marker*scale).max(3.),GOLD,1),
                 Kind::Mine=>{
                     ring(dc,p,(spec.mine_body*scale).max(3.),RED,1);
-                    ring(dc,p,(spec.mine_clearance*scale).max(7.),RED,2);
+                    ring(dc,p,spec.mine_clearance*scale,RED,2);
                     label(dc,p.x as i32+8,p.y as i32-23,&format!("M{}",o.id),RED);
                 }
                 Kind::Door=>{
@@ -866,7 +870,7 @@ pub fn run()->Result<(),String>{
             for i in 0..8{let(a,b)=vertices[i];let(c,e)=vertices[(i+1)%8];
                 line(dc,Point::new(p.x+a*z,p.y+b*z),Point::new(p.x+c*z,p.y+e*z),CYAN,1);
             }
-            ring(dc,p,(spec.drone_clearance*scale).max(7.),RED,1);
+            ring(dc,p,spec.drone_clearance*scale,RED,1);
             if let Some(h)=d.heading{
                 let a=Point::new(p.x+h.x*7.*scale,p.y+h.y*7.*scale);
                 let b=Point::new(p.x+h.x*25.*scale,p.y+h.y*25.*scale);

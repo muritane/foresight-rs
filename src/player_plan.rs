@@ -166,12 +166,21 @@ fn check(h:&Hazards,a:Point,b:Point,f0:f32,f1:f32,hw:f32,hh:f32)->Option<Risk>{
     block.is_none().then_some(risk)
 }
 /// Identical instantaneous contact/clearance geometry for occupancy probes.
+pub struct PointField<'a>{terrain:Option<&'a Terrain>,hazards:Hazards,hw:f32,hh:f32}
+impl<'a> PointField<'a>{
+    pub fn new(frame:&Frame,terrain:Option<&'a Terrain>,s:f32,physics:Physics)->Self{
+        Self{terrain,hazards:hazards(frame,frame,s,physics),hw:physics.half_width*s,hh:physics.half_height*s}
+    }
+    pub fn risk(&self,p:Point)->Option<Risk>{
+        if !p.finite(){return Some(Risk::Unknown);}
+        let base=match self.terrain.map(|t|space(t,p,self.hw,self.hh)){
+            Some(Space::Solid)=>return None,Some(Space::Free)=>Risk::Clear,_=>Risk::Unknown,
+        };
+        check(&self.hazards,p,p,0.,0.,self.hw,self.hh).map(|r|r.max(base))
+    }
+}
 pub fn point_risk(frame:&Frame,terrain:Option<&Terrain>,p:Point,s:f32,physics:Physics)->Option<Risk>{
-    let hw=physics.half_width*s;let hh=physics.half_height*s;
-    let base=match terrain.map(|t|space(t,p,hw,hh)){
-        Some(Space::Solid)=>return None,Some(Space::Free)=>Risk::Clear,_=>Risk::Unknown,
-    };
-    check(&hazards(frame,frame,s,physics),p,p,0.,0.,hw,hh).map(|r|r.max(base))
+    PointField::new(frame,terrain,s,physics).risk(p)
 }
 // Reverse coarse distance field; heuristic only, not a walkable path.
 struct Guide{step:f32,cols:usize,rows:usize,dist:Vec<u32>}
@@ -359,7 +368,7 @@ impl Planner{
         candidates.sort_by(|a,b|self.score(a.state).total_cmp(&self.score(b.state)));
         let mut counts=BTreeMap::new();let mut chosen=vec![];let mut reserve=vec![];
         for n in candidates{
-            let q=n.state;let bucket=((q.p.x/(self.search.diversity_cell*self.scale)).floor() as i32,(q.p.y/(28.*self.scale)).floor() as i32,q.stage);
+            let q=n.state;let bucket=((q.p.x/(self.search.diversity_cell*self.scale)).floor() as i32,(q.p.y/(self.search.diversity_cell*self.scale)).floor() as i32,q.stage);
             let count=counts.entry(bucket).or_insert(0usize);
             if *count<self.search.per_cell&&chosen.len()<self.search.beam_width{*count+=1;chosen.push(n);}else{reserve.push(n);}
         }
@@ -384,7 +393,9 @@ impl Planner{
             result.push(n);if k==0{break;}i=n.parent;k-=1;}
         result.reverse();result
     }
+    pub fn terminal_rejections(&self)->Option<usize>{(self.stopped&&self.initial_block.is_none()).then_some(self.rejected)}
     pub fn at_probe(&self,p:Point)->Vec<Option<Risk>>{
+        if self.initial_block.is_some(){return vec![None;self.layers.len()];}
         self.layers.iter().map(|l|l.nodes.iter().filter(|n|n.state.p.distance(p)<=self.search.probe_radius*self.scale)
             .map(|n|n.state.risk).min()).collect()
     }
@@ -429,6 +440,18 @@ impl Planner{
         let s=History::default().freeze(&l,0.,Some(&t)).unwrap();
         let p=Planner::new(&s,&t,l.ninja.unwrap(),Point::default(),1.,Physics::default(),false).unwrap();
         assert_eq!(p.initial_block.unwrap().id,1);assert!(p.done());
+    }
+    #[test]fn configured_contact_and_clearance_match_point_field(){
+        let t=floor();let mut l=level();
+        let mut d=crate::level::Drone::new(1,Point::new(100.,160.));d.visible=true;l.drones.push(d);
+        let s=History::default().freeze(&l,0.,Some(&t)).unwrap();
+        let frame=s.anchor_frame().unwrap();let origin=l.ninja.unwrap();
+        assert_eq!(point_risk(frame,Some(&t),origin,1.,Physics::default()),None);
+        let physics=Physics{drone_contact:10.,drone_clearance:20.,..Physics::default()};
+        assert_eq!(point_risk(frame,Some(&t),origin,1.,physics),Some(Risk::Conditional));
+        let p=Planner::new(&s,&t,origin,Point::default(),1.,physics,false).unwrap();
+        assert!(p.initial_block.is_none());
+        assert_eq!(p.layers[0].nodes[0].state.risk,Risk::Conditional);
     }
     #[test]fn exact_aabb_distance_and_crossing(){
         assert_eq!(swept_box_distance(Point::new(35.,0.),Point::new(35.,0.),8.,16.),27.);

@@ -8,7 +8,10 @@ pub fn at(frame:&Frame,terrain:Option<&Terrain>,p:Point,scale:f32)->Status{
 }
 pub fn at_with(frame:&Frame,terrain:Option<&Terrain>,p:Point,scale:f32,physics:Physics)->Status{
     if !p.finite(){return Status::Unknown;}
-    match player_plan::point_risk(frame,terrain,p,scale,physics){
+    status(player_plan::point_risk(frame,terrain,p,scale,physics))
+}
+pub fn status(risk:Option<Risk>)->Status{
+    match risk{
         None=>Status::Blocked,Some(Risk::Clear)=>Status::Clear,Some(Risk::Conditional)=>Status::Tentative,Some(Risk::Unknown)=>Status::Unknown,
     }
 }

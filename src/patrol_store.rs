@@ -1,6 +1,6 @@
 //! Disk cache of confirmed patrols per approximate visual level signature.
 //! Never persists a live phase or assumes a restored track is visible.
-use crate::{Point,level::{Level,Kind,Drone},patrol::Patrol};
+use crate::{Point,level::{Level,Kind,Drone},patrol::{Patrol,Sample}};
 use serde::{Serialize,Deserialize};
 use std::{path::Path,fs,io};
 
@@ -8,7 +8,7 @@ const VERSION:u32=1;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Landmark{kind:Kind,position:Point}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-struct SavedDrone{id:usize,initial:Point,patterns:Vec<Patrol>}
+struct SavedDrone{id:usize,initial:Point,patterns:Vec<Patrol>,#[serde(default)] attempt:Vec<Sample>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Entry{
     width:i32,height:i32,scale:f32,landmarks:Vec<Landmark>,drones:Vec<SavedDrone>,
@@ -29,13 +29,15 @@ fn valid_entry(e:&Entry)->bool{
     e.width>0&&e.height>0&&e.scale.is_finite()&&e.scale>0.
         &&(3..=4096).contains(&e.landmarks.len())&&e.landmarks.iter().all(|l|l.position.finite())
         &&e.drones.len()<=128&&e.drones.iter().all(|d|d.id>0&&d.initial.finite()
-            &&d.patterns.len()<=4&&d.patterns.iter().all(valid_pattern))
+            &&d.patterns.len()<=4&&d.patterns.iter().all(valid_pattern)
+            &&d.attempt.len()<=800&&d.attempt.iter().all(|s|s.time.is_finite()&&(0. ..=60.).contains(&s.time)&&s.position.finite())
+            &&d.attempt.windows(2).all(|s|s[0].time<s[1].time))
         &&e.drones.iter().enumerate().all(|(i,d)|!e.drones[..i].iter().any(|x|x.id==d.id))
 }
 fn signature(level:&Level,w:i32,h:i32,s:f32)->Entry{
     Entry{width:w,height:h,scale:s,
         landmarks:level.statics.iter().map(|o|Landmark{kind:o.kind,position:o.position}).collect(),
-        drones:level.drones.iter().map(|d|SavedDrone{id:d.id,initial:d.initial,patterns:d.patrol.patterns.clone()}).collect()}
+        drones:level.drones.iter().map(|d|SavedDrone{id:d.id,initial:d.initial,patterns:d.patrol.patterns.clone(),attempt:d.attempts.best.clone()}).collect()}
 }
 fn matches(a:&Entry,b:&Entry)->bool{
     if a.width!=b.width||a.height!=b.height||(a.scale-b.scale).abs()>0.02
@@ -84,9 +86,9 @@ impl Cache{
             // file was edited or a different detector version is used.
             if level.statics.iter().any(|o|o.id==saved.id){return 0;}
             let mut d=Drone::new(saved.id,saved.initial);
-            d.visible=false;d.patrol.patterns=saved.patterns.clone();drones.push(d);
+            d.visible=false;d.patrol.patterns=saved.patterns.clone();d.attempts.best=saved.attempt.clone();drones.push(d);
         }
-        let count=drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
+        let count=drones.iter().filter(|d|!d.patrol.patterns.is_empty()||!d.attempts.best.is_empty()).count();
         if count>0{level.drones=drones;}
         count
     }
@@ -95,7 +97,7 @@ impl Cache{
     pub fn remember(&mut self,level:&Level,w:i32,h:i32,s:f32)->bool{
         if !level.locked{return false;}
         let entry=signature(level,w,h,s);
-        if !valid_entry(&entry)||entry.drones.iter().all(|d|d.patterns.is_empty()){return false;}
+        if !valid_entry(&entry)||entry.drones.iter().all(|d|d.patterns.is_empty()&&d.attempt.is_empty()){return false;}
         let indices:Vec<_>=self.entries.iter().enumerate().filter(|(_,e)|matches(e,&entry)).map(|(i,_)|i).collect();
         if indices.len()>1{return false;}
         if let Some(&i)=indices.first(){
@@ -104,8 +106,9 @@ impl Cache{
             // any individual unit has not yet been recovered.
             let mut merged=entry;
             for d in &mut merged.drones{
-                if d.patterns.is_empty(){
-                    if let Some(previous)=old.drones.iter().find(|p|p.id==d.id){d.patterns=previous.patterns.clone();}
+                if let Some(previous)=old.drones.iter().find(|p|p.id==d.id){
+                    if d.patterns.is_empty(){d.patterns=previous.patterns.clone();}
+                    if d.attempt.len()<previous.attempt.len(){d.attempt=previous.attempt.clone();}
                 }
             }
             if serde_json::to_vec(old).ok()==serde_json::to_vec(&merged).ok(){return false;}

@@ -1,6 +1,6 @@
 [package]
 name = "foresight-rs"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Reusable visual tracking, prediction and navigation guidance"
 

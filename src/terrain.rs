@@ -3,7 +3,7 @@
 use crate::Point;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Cell { Unknown, Free, Solid }
-#[derive(Debug)]
+#[derive(Debug,Clone)]
 pub struct Terrain { pub width:usize,pub height:usize,pub step:usize,cols:usize,rows:usize,votes:Vec<i8> }
 impl Terrain {
     pub fn new(width:usize,height:usize,step:usize)->Self{

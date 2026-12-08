@@ -8,7 +8,7 @@ pub const PAST:f64=30.;
 pub const FUTURE:f64=5.;
 const STEP:f64=0.1;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Evidence{Observed,Coasting,Forecast,Provisional,Unknown}
+pub enum Evidence{Observed,Coasting,Forecast,Provisional,Replay,Unknown}
 #[derive(Clone,Debug)]
 pub struct UnitState{pub id:usize,pub position:Option<Point>,pub evidence:Evidence}
 #[derive(Clone,Debug)]
@@ -49,6 +49,7 @@ impl History{
     }
     pub fn freeze_scaled(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Option<Session>{
         if !level.locked||!now.is_finite(){return None;}
+        if level.phase==Phase::Waiting{return Some(restart_session(level,now,terrain,scale));}
         let anchor=Frame::observed(level,now);
         let mut history:Vec<_>=self.frames.iter().filter(|f|f.time<=now&&now-f.time<=PAST).cloned().collect();
         if history.last().is_some_and(|f|(f.time-now).abs()<1e-6){history.pop();}
@@ -110,11 +111,71 @@ impl History{
             }).collect();
             future.push(Frame{time:now+ahead,phase:level.phase,units,objects:anchor.objects.clone(),ninja:None});
         }
-        Some(Session{anchor:now,history,future,offset:0.})
+        Some(Session{anchor:now,history,future,offset:0.,restart:false})
     }
 }
-pub struct Session{pub anchor:f64,history:Vec<Frame>,future:Vec<Frame>,pub offset:f64}
+/// A hypothetical restart uses the last compatible recorded opening of
+/// each unit. This is not a continuation of the frozen death coordinates.
+fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Session{
+    let mut objects=Frame::observed(level,now).objects;
+    for o in &mut objects{o.collected=false;}
+    let mut bodies=vec![None;level.drones.len()];
+    let alignments:Vec<_>=level.drones.iter().map(|d|{
+        let mut learner=crate::patrol::Learner::default();
+        learner.patterns=d.patrol.patterns.clone();
+        for s in &d.attempts.best{learner.observe(s.position,s.time,scale);}
+        learner
+    }).collect();
+    let mut periodic:Vec<_>=alignments.iter().zip(&level.drones).map(|(a,d)|a.predict(d.attempts.duration(),0.).is_some()).collect();
+    let mut frames=Vec::new();
+    for k in 0..=(FUTURE/STEP).round() as usize{
+        let t=k as f64*STEP;
+        let before=bodies.clone();
+        let turns=if k>0{advance_group(&mut bodies,STEP as f32,28.*scale)}else{vec![false;bodies.len()]};
+        let mut units=Vec::new();
+        for (i,d) in level.drones.iter().enumerate(){
+            if turns[i]{periodic[i]=false;}
+            let mut evidence=Evidence::Unknown;let mut position=None;
+            if let Some(p)=d.attempts.position(t){
+                // Recorded prefix takes priority over simulated positions.
+                position=Some(p);evidence=Evidence::Replay;
+                bodies[i]=d.attempts.velocity(t).filter(|v|v.finite()&&v.distance(Point::default())<650.*scale)
+                    .map(|velocity|Body{position:p,velocity});
+            }else if t>d.attempts.duration()&& !d.attempts.best.is_empty(){
+                if periodic[i]{
+                    let end=d.attempts.duration();
+                    position=alignments[i].predict(end,t-end);
+                    if let (Some(p),Some(old))=(position,before[i]){
+                        bodies[i]=Some(Body{position:p,velocity:Point::new((p.x-old.position.x)/STEP as f32,(p.y-old.position.y)/STEP as f32)});
+                    }
+                    if position.is_some(){evidence=Evidence::Forecast;}
+                }
+                if position.is_none(){if let Some(mut b)=bodies[i]{
+                    if let Some(old)=before[i]{if terrain.is_some_and(|m|m.crosses_solid(old.position,b.position)){
+                        b=old;b.velocity.x= -b.velocity.x;b.velocity.y= -b.velocity.y;
+                        let q=Point::new(b.position.x+b.velocity.x*STEP as f32,b.position.y+b.velocity.y*STEP as f32);
+                        if terrain.is_none_or(|m|!m.crosses_solid(b.position,q)){b.position=q;}else{b.velocity=Point::default();}
+                    }}
+                    bodies[i]=Some(b);position=Some(b.position);evidence=Evidence::Provisional;
+                }}
+                if let Some(p)=position{if !p.finite()||terrain.is_some_and(|m|p.x<0.||p.y<0.||p.x>=m.width as f32||p.y>=m.height as f32||before[i].is_some_and(|b|m.crosses_solid(b.position,p))){
+                    position=None;evidence=Evidence::Unknown;bodies[i]=None;periodic[i]=false;
+                }}
+            }else{
+                // Unknown recorded interval: do not claim a measured path.
+                bodies[i]=None;
+            }
+            units.push(UnitState{id:d.id,position,evidence});
+        }
+        frames.push(Frame{time:now+t,phase:Phase::Waiting,units,objects:objects.clone(),ninja:if k==0{level.spawn}else{None}});
+    }
+    let anchor=frames.remove(0);
+    Session{anchor:now,history:vec![anchor],future:frames,offset:0.,restart:true}
+}
+
+pub struct Session{pub anchor:f64,history:Vec<Frame>,future:Vec<Frame>,pub offset:f64,pub restart:bool}
 impl Session{
+    pub fn future_frames(&self)->&[Frame]{&self.future}
     pub fn earliest(&self)->f64{self.history.first().map_or(0.,|f|f.time-self.anchor)}
     pub fn set_offset(&mut self,offset:f64){
         if offset.is_finite(){self.offset=offset.clamp(self.earliest(),FUTURE);}
@@ -155,6 +216,17 @@ impl Session{
         let u=&s.frame().unwrap().units[0];
         assert_eq!(u.evidence,Evidence::Provisional);
         assert!(u.position.unwrap().distance(Point::new(90.,30.))<1.);
+    }
+    #[test]fn paused_restart_uses_recorded_prefix_then_simulates(){
+        let mut l=Level::default();l.locked=true;l.phase=Phase::Waiting;
+        let mut d=Drone::new(1,Point::new(999.,20.));
+        for i in 0..21{let t=i as f64*0.1;d.attempts.record(t,Point::new(20.+t as f32*40.,20.));}
+        d.attempts.finish(1.);l.drones.push(d);
+        let mut s=History::default().freeze(&l,100.,None).unwrap();
+        assert!(s.restart);assert_eq!(s.frame().unwrap().units[0].position,Some(Point::new(20.,20.)));
+        s.set_offset(1.);assert_eq!(s.frame().unwrap().units[0].evidence,Evidence::Replay);
+        s.set_offset(3.);let u=&s.frame().unwrap().units[0];
+        assert_eq!(u.evidence,Evidence::Provisional);assert!(u.position.unwrap().distance(Point::new(140.,20.))<1.);
     }
     #[test]fn epoch_resets_history(){
         let mut h=History::default();let mut l=Level::default();l.locked=true;

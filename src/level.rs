@@ -3,6 +3,7 @@
 use crate::{Point,ninja::{self,Scene},vision::Detection};
 use std::collections::VecDeque;
 use crate::patrol::Learner;
+use crate::attempt::AttemptMemory;
 use crate::assignment::assign;
 use crate::encounter::{Body,advance_group};
 
@@ -28,10 +29,11 @@ pub struct Drone {
     association_hypothesis:Option<(f64,Body)>,
     pub observed_min:Point,pub observed_max:Point,
     pub patrol:Learner,
+    pub attempts:AttemptMemory,
 }
 impl Drone {
     pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
-        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default()}}
+        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default(),attempts:AttemptMemory::default()}}
     fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;self.association_hypothesis=None;}
     fn observe(&mut self,p:Point,now:f64,s:f32,running:bool){
         self.visible=true;self.occluded=false;self.association_hypothesis=None;
@@ -105,10 +107,11 @@ pub struct Level {
     pub ninja:Option<Point>,pub spawn:Option<Point>,
     previous_counts:Option<[usize;5]>,stable:u8,absent_dialog:u8,
     last_time:Option<f64>,pub locked:bool,pub raw_drone_count:usize,
+    attempt_start:Option<f64>,
 }
 impl Default for Level {
     fn default()->Self{Self{epoch:1,phase:Phase::Calibrating,statics:vec![],drones:vec![],
-        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0}}
+        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0,attempt_start:None}}
 }
 fn points(ds:&[Detection])->Vec<Point>{
     let mut p:Vec<_>=ds.iter().map(ninja::center).collect();
@@ -117,6 +120,9 @@ fn points(ds:&[Detection])->Vec<Point>{
 impl Level {
     pub fn reset(&mut self){let epoch=self.epoch+1;*self=Self::default();self.epoch=epoch;}
     pub fn suspend(&mut self){
+        // A focus/capture gap is not a verified restart. Do not join traces.
+        self.attempt_start=None;
+        for d in &mut self.drones{d.attempts.begin();}
         self.phase=if self.locked{Phase::Unknown}else{Phase::Calibrating};
         self.absent_dialog=0;self.last_time=None;self.ninja=None;
         for d in &mut self.drones{d.stop();d.visible=false;}
@@ -143,13 +149,14 @@ impl Level {
             self.locked=true;
         }
         if scene.dialog.is_some(){
+            if self.attempt_start.take().is_some(){for d in &mut self.drones{d.attempts.finish(s);}}
             self.absent_dialog=0;self.phase=Phase::Waiting;self.ninja=None;
             for d in &mut self.drones{d.stop();}
         }else if counts.iter().sum::<usize>()==0{
             self.suspend();return;
         }else{
             self.absent_dialog=self.absent_dialog.saturating_add(1);
-            if self.absent_dialog>=3{
+            if self.absent_dialog>=3||self.phase==Phase::Waiting{
                 if self.phase==Phase::Waiting {
                     // New attempt: restore static collectibles only if visibly present.
                     for o in &mut self.statics{if o.kind==Kind::Gold{
@@ -157,7 +164,8 @@ impl Level {
                         o.missing=0;
                     }}
                     // A respawn is a discontinuity, not a velocity sample.
-                    for d in &mut self.drones{d.position=d.initial;d.stop();d.visible=false;}
+                    self.attempt_start=Some(now);
+                    for d in &mut self.drones{d.attempts.begin();d.position=d.attempts.best.first().map_or(d.initial,|s|s.position);d.stop();d.visible=false;}
                 }
                 self.phase=Phase::Running;
             }
@@ -248,6 +256,7 @@ impl Level {
             if let Some(j)=j{
                 let had_hypothesis=d.association_hypothesis.is_some();
                 d.observe(obs[j],now,s,running);
+                if let Some(start)=self.attempt_start{if running{d.attempts.record(now-start,obs[j]);}}
                 if turns[i]||had_hypothesis{
                     // A modeled turn is a prior only. Apply it when the
                     // observed center actually supports the reflected state.

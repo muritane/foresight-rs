@@ -275,32 +275,64 @@ fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Sessi
     let offset=session.map_or(0.,|s|s.offset);
     ring(dc,Point::new(x(offset),y),8.,WHITE,3);
     label(dc,left as i32,y as i32-23,&format!("{:+.1}s history",low),CYAN);
-    label(dc,(x(0.) as i32-22).max(0),y as i32-23,"NOW",WHITE);
+    label(dc,(x(0.) as i32-22).max(0),y as i32-23,if session.is_some_and(|s|s.restart){"START"}else{"NOW"},WHITE);
     label(dc,(right as i32-70).max(0),y as i32-23,"+5s model",ORANGE);
     if session.is_none(){
-        label(dc,24,h-70,"T inspect timeline | G patrol graph",WHITE);
+        label(dc,24,h-70,"T inspect timeline | G patrol graph | O areas | P probe",WHITE);
     }else{
         label(dc,24,h-70,&format!("INSPECT {:+.1}s | hold Ctrl over bar or [ / ] | Home = anchor | T live",offset),WHITE);
     }
 }
+fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresight_rs::terrain::Terrain>,probe:Option<Point>,scale:f32,w:i32,h:i32){
+    use foresight_rs::opportunity::{self,Status};
+    let Some(frame)=s.frame()else{return;};
+    let color=|status|match status{Status::Blocked=>RED,Status::Clear=>0x0052d860,Status::Tentative=>GOLD,Status::Unknown=>0x00808080};
+    // Coarse dot mask avoids painting opaque regions over gameplay.
+    let step=(24.*scale).round().max(16.) as usize;
+    for y in (90..(h-85).max(90) as usize).step_by(step){
+        for x in (8..w.max(8) as usize).step_by(step){
+            let p=Point::new(x as f32,y as f32);
+            let status=opportunity::at(frame,t,p,scale);
+            if matches!(status,Status::Clear|Status::Tentative){ring(dc,p,2.,color(status),1);}
+        }
+    }
+    label(dc,12,69,"O areas: green = model-clear / amber = provisional / no dot = blocked or unknown",WHITE);
+    if let Some(p)=probe{
+        let status=opportunity::at(frame,t,p,scale);
+        ring(dc,p,10.,color(status),2);
+        label(dc,p.x as i32+12,p.y as i32+12,&format!("PROBE: {:?}",status),color(status));
+        let windows=opportunity::windows(s.future_frames(),s.anchor,t,p,scale);
+        let left=24.;let right=(w-24).max(25) as f32;
+        let y=(h-78).max(0) as f32;
+        let x=|time:f64|left+(right-left)*(time/foresight_rs::timeline::FUTURE) as f32;
+        for interval in &windows{
+            line(dc,Point::new(x((interval.start-0.05).max(0.)),y),Point::new(x((interval.end+0.05).min(foresight_rs::timeline::FUTURE)),y),color(interval.status),4);
+        }
+        let next=windows.iter().find(|i|matches!(i.status,Status::Clear|Status::Tentative)&&i.end>=s.offset.max(0.));
+        let msg=next.map_or_else(||"Probe: no known opening in horizon".to_string(),|i|format!("Probe: {:?} {:.1}-{:.1}s (sampled, not reachable guarantee)",i.status,i.start,i.end));
+        label(dc,24,(y-19.) as i32,&msg,WHITE);
+    }
+}
+
 fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32,spec:&ninja::NinjaSpec){
     use foresight_rs::timeline::Evidence;
     let Some(frame)=session.frame()else{
         label(dc,12,12,"HISTORY GAP: no recorded state at selected time",WHITE);return;
     };
     let predicted=session.offset>0.;
-    let heading=if predicted{"MODEL FORECAST - not actual gameplay"}else{"RECORDED MODEL STATE - live game behind overlay"};
+    let heading=if session.restart{"RESTART PREVIEW - prior attempt + hypothetical future"}else if predicted{"MODEL FORECAST - not actual gameplay"}else{"RECORDED MODEL STATE - live game behind overlay"};
     label(dc,12,12,&format!("{} | {:+.1}s | {}",heading,frame.time-session.anchor,frame.phase.name()),WHITE);
-    let mut unknown=0;let mut confirmed=0;let mut provisional=0;
+    let mut unknown=0;let mut confirmed=0;let mut provisional=0;let mut replay=0;
     let mut labels=Vec::new();
     for u in &frame.units{
         if let Some(p)=u.position{
-            let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Provisional=>0x00d88cdb,Evidence::Unknown=>0x00a0a0a0};
+            let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Replay=>0x00d4b68a,Evidence::Provisional=>0x00d88cdb,Evidence::Unknown=>0x00a0a0a0};
             ring(dc,p,(spec.drone_body*scale).max(4.),color,2);
             ring(dc,p,(spec.drone_clearance*scale).max(7.),color,1);
             if u.evidence==Evidence::Forecast{confirmed+=1;}
             if u.evidence==Evidence::Provisional{provisional+=1;}
-            labels.push((u.id,p,format!("D{}{}",u.id,if u.evidence==Evidence::Provisional{" ?"}else{""}),color));
+            if u.evidence==Evidence::Replay{replay+=1;}
+            labels.push((u.id,p,format!("D{}{}",u.id,if u.evidence==Evidence::Provisional{" ?"}else if u.evidence==Evidence::Replay{" R"}else{""}),color));
         }else{unknown+=1;}
     }
     label_units(dc,&labels,scale);
@@ -313,17 +345,17 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
         }
     }
     if let Some(p)=frame.ninja{ring(dc,p,16.*scale,WHITE,2);}
-    label(dc,12,31,&format!("{} of {} located | {} periodic | {} provisional | {} unknown",frame.units.len()-unknown,frame.units.len(),confirmed,provisional,unknown),WHITE);
-    if predicted{label(dc,12,50,if frame.phase!=Phase::Running{"Game not running at anchor: capture a running attempt with T."}else{"Orange = periodic forecast | purple ? = encounter simulation | no player forecast"},WHITE);}
+    label(dc,12,31,&format!("{} of {} located | {} periodic | {} replay | {} provisional | {} unknown",frame.units.len()-unknown,frame.units.len(),confirmed,replay,provisional,unknown),WHITE);
+    if predicted{label(dc,12,50,if session.restart{"R = prior attempt | purple ? = simulation | unknown if no opening recorded"}else if frame.phase!=Phase::Running{"Game state unknown at anchor."}else{"Orange = periodic forecast | purple ? = encounter simulation | no player forecast"},WHITE);}
 }
 
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.8 | focus Flash Player, then wait for calibration.");
-    println!("T timeline | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
-    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME];
-    let mut old_keys=[false;18];
+    println!("Foresight N v0.9 | focus Flash Player, then wait for calibration.");
+    println!("T timeline | O opportunity grid | P location probe | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
+    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME,0x4F,0x50];
+    let mut old_keys=[false;20];
     let mut target:HWND=null_mut();
     let mut active=false;let mut enabled=true;let mut guide=false;
     let mut terrain_display=true;
@@ -342,6 +374,9 @@ pub fn run()->Result<(),String>{
     let mut session:Option<foresight_rs::timeline::Session>=None;
     let mut session_graph:Option<foresight_rs::spatial_graph::PatrolGraph>=None;
     let mut graph_display=false;
+    let mut opportunity_display=true;
+    let mut probe:Option<Point>=None;
+    let mut session_terrain:Option<foresight_rs::terrain::Terrain>=None;
     let mut graph=foresight_rs::spatial_graph::PatrolGraph::new(12.);
     let mut graph_update=f64::NEG_INFINITY;
     let cache_path=std::path::Path::new("foresight-patrols-v3.json");
@@ -364,7 +399,7 @@ pub fn run()->Result<(),String>{
             }
         }
         let current=keys.map(|k|unsafe{GetAsyncKeyState(k)<0});
-        let pressed=std::array::from_fn::<bool,18,_>(|i|current[i]&&!old_keys[i]);
+        let pressed=std::array::from_fn::<bool,20,_>(|i|current[i]&&!old_keys[i]);
         old_keys=current;
         let foreground=unsafe{GetForegroundWindow()};
         if pressed[9]{if cache_dirty&&cache_writable{if let Err(e)=cache.save(cache_path){eprintln!("Cache save failed: {e}");}}return Ok(());}
@@ -385,6 +420,7 @@ pub fn run()->Result<(),String>{
         if pressed[11]{patrol_display=(patrol_display+1)%3;}
         if pressed[12]{terrain_display=!terrain_display;}
         if pressed[14]{graph_display=!graph_display;}
+        if pressed[18]{opportunity_display=!opportunity_display;}
         if pressed[1]{desktop_capture=!desktop_capture;level.suspend();}
         if pressed[2]||pressed[3]||pressed[8]{
             if pressed[2]{scale_adjust=(scale_adjust/1.15).max(0.25);}
@@ -453,7 +489,7 @@ pub fn run()->Result<(),String>{
         if level.locked&&restored_epoch!=Some(level.epoch){
             restored_epoch=Some(level.epoch);
             let restored_count=cache.restore(&mut level,w,h,scale);
-            if restored_count>0{println!("Restored {} learned drone patrols; synchronizing IDs.",restored_count);}
+            if restored_count>0{println!("Restored {} drone models/recordings; synchronizing IDs.",restored_count);}
         }
         if level.locked&&now-last_save>=1.0{
             last_save=now;
@@ -463,7 +499,7 @@ pub fn run()->Result<(),String>{
             }
         }
         if history.reset_if_changed(level.epoch){
-            session=None;session_graph=None;graph_update=f64::NEG_INFINITY;
+            session=None;session_graph=None;session_terrain=None;probe=None;graph_update=f64::NEG_INFINITY;
         }
         history.record(&level,now);
         if now-graph_update>=0.5{
@@ -471,13 +507,14 @@ pub fn run()->Result<(),String>{
             graph_update=now;
         }
         if pressed[13]{
-            if session.is_some(){session=None;session_graph=None;}
+            if session.is_some(){session=None;session_graph=None;session_terrain=None;probe=None;}
             else{
                 session=history.freeze_scaled(&level,now,terrain.as_ref(),scale);
-                if session.is_some(){session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
+                if session.is_some(){session_terrain=terrain.clone();probe=None;session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
             }
         }
         if let Some(s)=&mut session{
+            if pressed[19]{probe=cursor(x,y,w,h);}
             if pressed[15]{s.set_offset(s.offset-0.1);}
             if pressed[16]{s.set_offset(s.offset+0.1);}
             if pressed[17]{s.set_offset(0.);}
@@ -504,6 +541,7 @@ pub fn run()->Result<(),String>{
         }}
         if let Some(s)=&session{
             if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
+            if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h);}
             draw_reconstruction(dc,s,scale,&spec);
             timeline_bar(dc,w,h,Some(s));
             if !active{

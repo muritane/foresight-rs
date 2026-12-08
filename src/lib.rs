@@ -27,3 +27,6 @@ pub mod spatial_graph;
 pub mod timeline;
 
 pub mod encounter;
+
+pub mod attempt;
+pub mod opportunity;

@@ -26,9 +26,10 @@ pub struct Edge{pub from:NodeId,pub to:NodeId,pub owners:BTreeSet<RouteId>,pub m
 pub struct PatrolGraph{
     pub grid:SpatialGrid,pub nodes:BTreeSet<NodeId>,
     pub edges:BTreeMap<(NodeId,NodeId),Edge>,pub routes:Vec<Traversal>,
+    pub candidates:BTreeMap<(NodeId,NodeId),BTreeSet<usize>>,
 }
 impl PatrolGraph {
-    pub fn new(spacing:f32)->Self{Self{grid:SpatialGrid::new(spacing),nodes:BTreeSet::new(),edges:BTreeMap::new(),routes:vec![]}}
+    pub fn new(spacing:f32)->Self{Self{grid:SpatialGrid::new(spacing),nodes:BTreeSet::new(),edges:BTreeMap::new(),routes:vec![],candidates:BTreeMap::new()}}
     pub fn add(&mut self,owner:RouteId,p:&Patrol){
         if p.samples.len()<2||!p.period.is_finite()||p.period<=0.{return;}
         let mut visits:Vec<Visit>=Vec::new();
@@ -71,11 +72,31 @@ impl PatrolGraph {
         }
         segments
     }
+    pub fn add_candidate(&mut self,unit:usize,trace:&[Point]){
+        for pair in trace.windows(2){
+            let(a,b)=(pair[0],pair[1]);
+            if !a.finite()||!b.finite(){continue;}
+            let n=(a.distance(b)/(self.grid.spacing*0.4)).ceil().clamp(1.,1024.) as usize;
+            let mut last=self.grid.node(a);
+            for k in 1..=n{
+                let f=k as f32/n as f32;
+                let node=self.grid.node(Point::new(a.x+(b.x-a.x)*f,a.y+(b.y-a.y)*f));
+                if node==last{continue;}
+                let edge=if last<node{(last,node)}else{(node,last)};
+                self.candidates.entry(edge).or_default().insert(unit);
+                last=node;
+            }
+        }
+    }
     pub fn from_level(level:&Level,spacing:f32)->Self{
         let mut graph=Self::new(spacing);
         for d in &level.drones{for (pattern,p) in d.patrol.patterns.iter().enumerate(){
             graph.add(RouteId{unit:d.id,pattern},p);
         }}
+        for d in &level.drones{
+            graph.add_candidate(d.id,d.patrol.retained_polyline());
+            graph.add_candidate(d.id,d.patrol.observed_polyline());
+        }
         graph
     }
 }
@@ -83,6 +104,13 @@ impl PatrolGraph {
     use super::*;use crate::patrol::Sample;
     fn bounce(a:Point,b:Point)->Patrol{
         Patrol{period:2.,polyline:vec![a,b,a],samples:vec![Sample{time:0.,position:a},Sample{time:1.,position:b},Sample{time:2.,position:a}],fit_error:0.}
+    }
+    #[test]fn candidates_do_not_become_confirmed_routes(){
+        let mut g=PatrolGraph::new(10.);
+        let trace=[Point::new(0.,0.),Point::new(30.,0.)];
+        for id in 1..=8{g.add_candidate(id,&trace);}
+        assert!(g.routes.is_empty());assert!(g.edges.is_empty());
+        assert_eq!(g.candidates.values().next().unwrap().len(),8);
     }
     #[test]fn shared_nodes_do_not_merge_routes(){
         let mut g=PatrolGraph::new(10.);

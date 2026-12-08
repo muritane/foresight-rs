@@ -217,7 +217,11 @@ fn unit_color(id:usize)->u32{
 }
 fn draw_patrol_graph(dc:HDC,graph:&foresight_rs::spatial_graph::PatrolGraph){
     let mut labeled=std::collections::BTreeSet::new();
-    for ((a,b),owners) in graph.shared_segments(){
+    let confirmed=graph.shared_segments();
+    let mut segments=confirmed.clone();
+    for (key,owners) in &graph.candidates{segments.entry(*key).or_default().extend(owners.iter().copied());}
+    for ((a,b),owners) in segments{
+        let key=(a,b);
         let a=graph.grid.position(a);let b=graph.grid.position(b);
         let dx=b.x-a.x;let dy=b.y-a.y;let len=dx.hypot(dy);
         if len<0.1{continue;}
@@ -226,7 +230,12 @@ fn draw_patrol_graph(dc:HDC,graph:&foresight_rs::spatial_graph::PatrolGraph){
             let offset=(i as f32-(owners.len()-1) as f32*0.5)*3.;
             let p=Point::new(a.x+nx*offset,a.y+ny*offset);
             let q=Point::new(b.x+nx*offset,b.y+ny*offset);
-            line(dc,p,q,unit_color(*id),2);
+            if confirmed.get(&key).is_some_and(|ids|ids.contains(id)){
+                line(dc,p,q,unit_color(*id),2);
+            }else{
+                let m=Point::new(p.x+(q.x-p.x)*0.55,p.y+(q.y-p.y)*0.55);
+                line(dc,p,m,unit_color(*id),1);
+            }
             if labeled.insert(*id){label(dc,p.x as i32+4,p.y as i32-12,&format!("D{}",id),unit_color(*id));}
         }
     }
@@ -247,7 +256,9 @@ fn label_units(dc:HDC,units:&[(usize,Point,String,u32)],scale:f32){
         for (_,p,text,color) in band{
             if p.x-last_x<110.*scale.max(0.7){row=(row+1)%8;}else{row=0;}
             last_x=p.x;
-            let q=Point::new(p.x+5.,(p.y-25.-row as f32*16.).max(85.));
+            let above=p.y-25.-row as f32*16.;
+            let y=if p.y>=220.{above}else{p.y+20.+row as f32*16.};
+            let q=Point::new(p.x+5.,y);
             line(dc,p,q,color,1);label(dc,q.x as i32,q.y as i32,&text,color);
         }
     }

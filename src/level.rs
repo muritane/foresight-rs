@@ -25,15 +25,16 @@ pub struct Drone {
     pub id:usize,pub position:Point,pub initial:Point,pub velocity:Point,
     pub visible:bool,pub samples:VecDeque<(f64,Point)>,
     pub last_seen:Option<f64>,pub occluded:bool,pub association_velocity:Point,
+    association_hypothesis:Option<(f64,Body)>,
     pub observed_min:Point,pub observed_max:Point,
     pub patrol:Learner,
 }
 impl Drone {
     pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
-        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),observed_min:p,observed_max:p,patrol:Learner::default()}}
-    fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;}
+        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default()}}
+    fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;self.association_hypothesis=None;}
     fn observe(&mut self,p:Point,now:f64,s:f32,running:bool){
-        self.visible=true;self.occluded=false;
+        self.visible=true;self.occluded=false;self.association_hypothesis=None;
         if running {
             if let Some(t)=self.last_seen{
                 let dt=(now-t) as f32;
@@ -77,6 +78,10 @@ impl Drone {
         self.velocity=Point::new(vx,vy);
     }
     pub fn association_position(&self,now:f64)->Point{
+        if let Some((t,b))=self.association_hypothesis{
+            let dt=(now-t).clamp(0.,1.25) as f32;
+            return Point::new(b.position.x+b.velocity.x*dt,b.position.y+b.velocity.y*dt);
+        }
         if let Some(p)=self.patrol.coast(now){return p;}
         let dt=self.last_seen.map_or(0.,|t|(now-t).clamp(0.,1.25)) as f32;
         Point::new(self.position.x+self.association_velocity.x*dt,self.position.y+self.association_velocity.y*dt)
@@ -184,9 +189,9 @@ impl Level {
         let mut bodies:Vec<_>=self.drones.iter().map(|d|{
             if !running||!d.coasting(now){return None;}
             // Synchronize last observations to previous frame time.
-            let elapsed=d.last_seen.map_or(0.,|t|(now-dt-t).clamp(0.,1.25)) as f32;
-            let v=d.association_velocity;
-            Some(Body{position:Point::new(d.position.x+v.x*elapsed,d.position.y+v.y*elapsed),velocity:v})
+            let (t,b)=d.association_hypothesis.or_else(||d.last_seen.map(|t|(t,Body{position:d.position,velocity:d.association_velocity})))?;
+            let elapsed=(now-dt-t).clamp(0.,1.25) as f32;
+            Some(Body{position:Point::new(b.position.x+b.velocity.x*elapsed,b.position.y+b.velocity.y*elapsed),velocity:b.velocity})
         }).collect();
         let turns=advance_group(&mut bodies,dt.clamp(0.,0.7) as f32,28.*s);
         let predicted:Vec<_>=self.drones.iter().enumerate().map(|(i,d)|{
@@ -241,17 +246,18 @@ impl Level {
         let assignment=assign(&costs,110.,2.0);
         for (i,(d,j)) in self.drones.iter_mut().zip(assignment).enumerate(){
             if let Some(j)=j{
+                let had_hypothesis=d.association_hypothesis.is_some();
                 d.observe(obs[j],now,s,running);
-                if turns[i]{
+                if turns[i]||had_hypothesis{
                     // A modeled turn is a prior only. Apply it when the
                     // observed center actually supports the reflected state.
-                    let b=bodies[i].unwrap();
-                    if b.position.distance(obs[j])<12.*s{
+                    if let Some(b)=bodies[i]{if b.position.distance(obs[j])<12.*s{
                         d.association_velocity=b.velocity;
-                    }
+                    }}
                 }
             }else{
                 d.miss(now,running);
+                if d.occluded{d.association_hypothesis=bodies[i].map(|b|(now,b));}
                 // Keep the last measured position/time intact. No predicted
                 // positions are inserted into learning history.
             }

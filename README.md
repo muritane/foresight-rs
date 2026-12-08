@@ -8,7 +8,7 @@ The reported N drones reverse on head-on encounters. The new approximate profile
 
 T now includes provisional future states from recent measured velocities even when no patrol is confirmed. Orange denotes synchronized periodic predictions; purple question-mark markers denote provisional group simulation. Wall response is approximate; unknown tracks are still unknown, and a waiting/dead anchor does not simulate a hypothetical restart. The five-second forecast is frozen at T; leave and reenter T for a new anchor. The HUD explains forecast coverage.
 
-G shows shared confirmed graph segments as individual parallel colored lanes per unit, merging reciprocal directions for display only. Real coordinates are unchanged. Unit labels use leader lines and staggered rows to reduce overlap in live and inspection views. F2 still controls ordinary traces. Previous cache v2 may contain pass-through identity errors, so v0.8 uses foresight-patrols-v3.json without deleting older files. Relearn on a fresh level.
+G shows shared graph segments as individual parallel colored lanes per unit, merging reciprocal directions for display only. Solid lanes are confirmed patrols; dashed lanes are candidate observation traces and do not become timed routes. During an occlusion the tracker retains a separate encounter-aware hypothesis without writing it into measured history. Real coordinates are unchanged. Unit labels use leader lines and staggered rows to reduce overlap in live and inspection views. F2 still controls ordinary traces. Previous cache v2 may contain pass-through identity errors, so v0.8 uses foresight-patrols-v3.json without deleting older files. Relearn on a fresh level.
 
 ## v0.7.0 — time inspection and shared patrol graph
 

@@ -369,10 +369,10 @@ impl InputMonitor{
         let stop=Arc::new(AtomicBool::new(false));
         let (shared,stopping)=(state.clone(),stop.clone());
         let worker=thread::spawn(move||{
-            let mut active=[false;N];let mut prev=[false;N];let mut generation=u64::MAX;
+            let mut active=[false;N];let mut prev_key=[false;N];let mut generation=u64::MAX;
             while !stopping.load(Ordering::Relaxed){
                 if let Ok(mut s)=shared.lock(){
-                    if s.generation!=generation{generation=s.generation;active.fill(false);prev.fill(false);}
+                    if s.generation!=generation{generation=s.generation;active.fill(false);prev_key.fill(false);}
                     let focused=s.target!=0&&unsafe{GetForegroundWindow()} as usize==s.target;
                     let down=|k:i32|unsafe{GetAsyncKeyState(k)}<0;
                     let mods=(if down(VK_CONTROL){CTRL}else{0})|(if down(VK_SHIFT){SHIFT}else{0})|(if down(VK_MENU){ALT}else{0});
@@ -380,12 +380,15 @@ impl InputMonitor{
                         let i=a as usize;
                         let eligible=matches!(a,Action::Attach|Action::Exit)||(focused&&(a!=Action::GameJump||s.armed));
                         let chord=s.bindings.chord(a);
+                        let base_down=eligible&&chord.is_some_and(|c|down(c.key));
                         let held=eligible&&chord.is_some_and(|c|c.down(mods,down));
-                        if eligible&&active[i]&&held&&!prev[i]{s.pressed[i]=Some(clock.elapsed().as_secs_f64());}
+                        // Require a new base-key press. Releasing Shift
+                        // while T is still held cannot fire plain T.
+                        if eligible&&active[i]&&held&&!prev_key[i]{s.pressed[i]=Some(clock.elapsed().as_secs_f64());}
                         // A jump may have occurred just before the dialog
                         // disappeared; preserve it until the main loop reads.
                         if !eligible&&a!=Action::GameJump{s.pressed[i]=None;}
-                        s.held[i]=held;prev[i]=held;active[i]=eligible;
+                        s.held[i]=held;prev_key[i]=base_down;active[i]=eligible;
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -423,7 +426,8 @@ pub fn run()->Result<(),String>{
     let binding_path=std::path::Path::new("foresight-keys.json");
     let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
     let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
-    println!("Keys: {} (edit and save to reload)\n{}",binding_path.display(),bindings.describe());
+    let absolute=std::env::current_dir().map(|p|p.join(binding_path)).unwrap_or_else(|_|binding_path.to_path_buf());
+    println!("Keys: {} (edit and save to reload)\n{}",absolute.display(),bindings.describe());
     let mut binding_check=Instant::now();
     let mut binding_error=None::<String>;
     let mut target:HWND=null_mut();
@@ -480,7 +484,7 @@ pub fn run()->Result<(),String>{
                         Err(e)=>{eprintln!("Key config rejected: {e}; keeping previous bindings.");binding_error=Some(e);}
                     }
                 }
-                Ok(_)=>{},
+                Ok(_)=>{if binding_error.is_some(){binding_error=Bindings::parse(&binding_raw).err();}},
                 Err(e)=>{let msg=e.to_string();if binding_error.as_ref()!=Some(&msg){eprintln!("Key config unavailable: {msg}; keeping previous bindings.");binding_error=Some(msg);}}
             }
         }
@@ -567,6 +571,7 @@ pub fn run()->Result<(),String>{
         }
         let previous_phase=level.phase;
         let key_event=input.take_jump().or(events[Action::GameJump as usize]);
+        let key_event=if pressed(Action::Recalibrate)||pressed(Action::ScaleDown)||pressed(Action::ScaleUp)||pressed(Action::CaptureMode){None}else{key_event};
         let event=bootstrap.update(&mut level,&scene,now,scale,key_event);
         input.configure(target,scene.dialog.is_some());
         if matches!(event,foresight_rs::bootstrap::Event::Seeded|foresight_rs::bootstrap::Event::Resynced){

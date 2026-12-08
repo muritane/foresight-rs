@@ -13,5 +13,8 @@
   "step_height": 5,
   "landing_limit": 620,
   "switch_radius": 24,
-  "exit_radius": 28
+  "exit_radius": 28,
+  "drone_clearance": 32,
+  "mine_clearance": 24,
+  "uncertain_margin": 12
 }

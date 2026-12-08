@@ -13,10 +13,11 @@ pub struct Physics{
     pub max_run_speed:f32,pub jump_speed:f32,pub max_fall_speed:f32,pub wall_slide_speed:f32,
     pub wall_jump_speed:f32,pub half_width:f32,pub half_height:f32,pub step_height:f32,
     pub landing_limit:f32,pub switch_radius:f32,pub exit_radius:f32,
+    pub drone_clearance:f32,pub mine_clearance:f32,pub uncertain_margin:f32,
 }
 impl Default for Physics{fn default()->Self{Self{gravity:1000.,acceleration:1200.,air_acceleration:550.,brake:1500.,
     max_run_speed:340.,jump_speed:480.,max_fall_speed:700.,wall_slide_speed:120.,wall_jump_speed:260.,
-    half_width:8.,half_height:16.,step_height:5.,landing_limit:620.,switch_radius:24.,exit_radius:28.}}}
+    half_width:8.,half_height:16.,step_height:5.,landing_limit:620.,switch_radius:24.,exit_radius:28.,drone_clearance:32.,mine_clearance:24.,uncertain_margin:12.}}}
 impl Physics{
     pub fn load(path:&std::path::Path)->Result<Self,String>{
         let p=match std::fs::read_to_string(path){
@@ -24,9 +25,9 @@ impl Physics{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Self::default(),
             Err(e)=>return Err(e.to_string()),
         };
-        let positive=[p.gravity,p.acceleration,p.air_acceleration,p.brake,p.max_run_speed,p.jump_speed,p.max_fall_speed,p.wall_slide_speed,p.wall_jump_speed,p.half_width,p.half_height,p.landing_limit,p.switch_radius,p.exit_radius];
+        let positive=[p.gravity,p.acceleration,p.air_acceleration,p.brake,p.max_run_speed,p.jump_speed,p.max_fall_speed,p.wall_slide_speed,p.wall_jump_speed,p.half_width,p.half_height,p.landing_limit,p.switch_radius,p.exit_radius,p.drone_clearance,p.mine_clearance];
         if positive.iter().any(|v|!v.is_finite()||*v<=0.||*v>10000.)||!p.step_height.is_finite()||!(0. ..=20.).contains(&p.step_height)
-            ||p.half_width>40.||p.half_height>50.||p.max_run_speed>1000.||p.max_fall_speed>1500.||p.jump_speed>1500.||p.wall_jump_speed>1000.{
+            ||p.half_width>40.||p.half_height>50.||p.max_run_speed>1000.||p.max_fall_speed>1500.||p.jump_speed>1500.||p.wall_jump_speed>1000.||p.drone_clearance>100.||p.mine_clearance>100.||!p.uncertain_margin.is_finite()||!(0. ..=100.).contains(&p.uncertain_margin){
             return Err("physics values outside supported bounds".into());
         }
         Ok(p)
@@ -71,9 +72,16 @@ fn relative_distance(a:Point,b:Point,c:Point,d:Point)->f32{
     let f=if len>1e-8{(-(x.x*dx+x.y*dy)/len).clamp(0.,1.)}else{0.};
     (x.x+dx*f).hypot(x.y+dy*f)
 }
+fn contacts_goal(t:&Terrain,p:Point,goal:Point,radius:f32,s:f32)->bool{
+    let distance=p.distance(goal);
+    if distance>radius{return false;}
+    if distance<=3.*s{return true;}
+    let q=lerp(p,goal,(1.-3.*s/distance).clamp(0.,1.));
+    !t.crosses_solid(p,q)
+}
 struct Hazard{a:Point,b:Point,r:f32}
 struct Hazards{moving:Vec<Hazard>,risk:Risk}
-fn hazards(a:&Frame,b:&Frame,s:f32,player:f32)->Hazards{
+fn hazards(a:&Frame,b:&Frame,s:f32,player:f32,physics:Physics)->Hazards{
     let mut moving=vec![];let mut risk=Risk::Clear;
     for u in &a.units{
         let next=b.units.iter().find(|v|v.id==u.id);
@@ -83,16 +91,16 @@ fn hazards(a:&Frame,b:&Frame,s:f32,player:f32)->Hazards{
             (Some(p),Some(q))=>{
                 let conditional=provisional(u.evidence)||next.is_some_and(|v|provisional(v.evidence));
                 if conditional{risk=risk.max(Risk::Conditional);}
-                moving.push(Hazard{a:p,b:q,r:32.*s+player+if conditional{12.*s}else{0.}});
+                moving.push(Hazard{a:p,b:q,r:physics.drone_clearance*s+player+if conditional{physics.uncertain_margin*s}else{0.}});
             }
-            (p,q)=>{risk=Risk::Unknown;if let Some(p)=p.or(q){moving.push(Hazard{a:p,b:p,r:44.*s+player});}}
+            (p,q)=>{risk=Risk::Unknown;if let Some(p)=p.or(q){moving.push(Hazard{a:p,b:p,r:(physics.drone_clearance+physics.uncertain_margin)*s+player});}}
         }
     }
     if b.units.iter().any(|u|!a.units.iter().any(|v|v.id==u.id)){risk=Risk::Unknown;}
     Hazards{moving,risk}
 }
-fn intersects(h:&Hazards,mines:&[Point],a:Point,b:Point,f0:f32,f1:f32,s:f32,r:f32)->bool{
-    mines.iter().any(|&p|relative_distance(a,b,p,p)<24.*s+r)||
+fn intersects(h:&Hazards,mines:&[Point],a:Point,b:Point,f0:f32,f1:f32,mine_radius:f32)->bool{
+    mines.iter().any(|&p|relative_distance(a,b,p,p)<mine_radius)||
     h.moving.iter().any(|v|relative_distance(a,b,lerp(v.a,v.b,f0),lerp(v.a,v.b,f1))<v.r)
 }
 // Reverse coarse distance field; heuristic only, not a walkable path.
@@ -154,16 +162,16 @@ impl Planner{
         let exit_guide=goals.map(|g|Guide::new(terrain,g.exit,scale));
         let mines=anchor.objects.iter().filter(|o|o.kind==Kind::Mine&&!o.collected).map(|o|o.position).collect::<Vec<_>>();
         let mut hz=Vec::new();let mut prev=anchor;
-        for f in session.future_frames(){hz.push(hazards(prev,f,scale,hw.max(hh)));prev=f;}
+        for f in session.future_frames(){hz.push(hazards(prev,f,scale,hw.max(hh),physics));prev=f;}
         let grounded=touch(terrain,p,hw,hh,0.,(4.*scale).max(terrain.step as f32));
         let mut v=Point::new(velocity.x.clamp(-physics.max_run_speed*scale,physics.max_run_speed*scale),
             velocity.y.clamp(-physics.jump_speed*scale,physics.max_fall_speed*scale));
         if grounded&&v.y>0.{v.y=0.;}
         let mut risk=if assumed_origin||space(terrain,p,hw,hh)==Space::Unknown{Risk::Unknown}else{Risk::Clear};
-        let init=hazards(anchor,anchor,scale,hw.max(hh));
-        if intersects(&init,&mines,p,p,0.,0.,scale,hw.max(hh)){return Err("player starts inside modeled hazard clearance".into());}
+        let init=hazards(anchor,anchor,scale,hw.max(hh),physics);
+        if intersects(&init,&mines,p,p,0.,0.,physics.mine_clearance*scale+hw.max(hh)){return Err("player starts inside modeled hazard clearance".into());}
         risk=risk.max(init.risk);
-        let stage=if goals.is_some_and(|g|p.distance(g.switch)<=physics.switch_radius*scale){1}else{0};
+        let stage=if goals.is_some_and(|g|contacts_goal(terrain,p,g.switch,physics.switch_radius*scale,scale)){1}else{0};
         let root=Node{state:State{p,v,grounded,wall:0,stage,risk},parent:0,action:Move::Wait,trace:vec![p]};
         Ok(Self{layers:vec![Layer{nodes:vec![root]}],goals,origin:p,assumed_origin,completion:None,stopped:false,
             terrain:terrain.clone(),physics,scale,hazards:hz,mines,switch_guide,exit_guide,pending:BTreeMap::new(),cursor:0})
@@ -189,7 +197,7 @@ impl Planner{
     fn simulate(&self,mut q:State,m:Move,k:usize)->Option<(State,Vec<Point>)>{
         if q.stage==2{return None;}
         let t=&self.terrain;let p=self.physics;let s=self.scale;let dt=DT as f32/SUB as f32;
-        let hw=p.half_width*s;let hh=p.half_height*s;let radius=hw.max(hh);let h=self.hazards.get(k)?;
+        let hw=p.half_width*s;let hh=p.half_height*s;let mine_radius=p.mine_clearance*s+hw.max(hh);let h=self.hazards.get(k)?;
         let dir=m.dir();
         if m.jumps(){
             if q.grounded{q.v.y= -p.jump_speed*s;q.grounded=false;}
@@ -215,7 +223,7 @@ impl Planner{
                             if space(t,up,hw,hh)==Space::Solid{break;}
                             if space(t,over,hw,hh)!=Space::Solid{
                                 let f=i as f32/SUB as f32;
-                                if intersects(h,&self.mines,q.p,up,f,f,s,radius)||intersects(h,&self.mines,up,over,f,f,s,radius){return None;}
+                                if intersects(h,&self.mines,q.p,up,f,f,mine_radius)||intersects(h,&self.mines,up,over,f,f,mine_radius){return None;}
                                 if space(t,up,hw,hh)==Space::Unknown{q.risk=Risk::Unknown;}
                                 q.p=over;stepped=true;break;
                             }
@@ -241,11 +249,11 @@ impl Planner{
             }
             if q.v.y>=0.&&touch(t,q.p,hw,hh,0.,probe){q.grounded=true;}
             let f0=i as f32/SUB as f32;let f1=(i+1) as f32/SUB as f32;
-            if intersects(h,&self.mines,a,mid,f0,f1,s,radius)||intersects(h,&self.mines,mid,q.p,f0,f1,s,radius){return None;}
+            if intersects(h,&self.mines,a,mid,f0,f1,mine_radius)||intersects(h,&self.mines,mid,q.p,f0,f1,mine_radius){return None;}
             if space(t,q.p,hw,hh)==Space::Unknown{q.risk=Risk::Unknown;}
             if let Some(g)=self.goals{
-                if q.stage==0&&relative_distance(a,q.p,g.switch,g.switch)<=p.switch_radius*s{q.stage=1;}
-                if q.stage==1&&relative_distance(a,q.p,g.exit,g.exit)<=p.exit_radius*s{q.stage=2;}
+                if q.stage==0&&contacts_goal(t,q.p,g.switch,p.switch_radius*s,s){q.stage=1;}
+                if q.stage==1&&contacts_goal(t,q.p,g.exit,p.exit_radius*s,s){q.stage=2;}
             }
             trace.push(q.p);
             if q.stage==2{break;}
@@ -330,7 +338,7 @@ impl Planner{
     }
     #[test]fn unknown_hazard_and_swept_crossing(){
         let a=Frame{time:0.,phase:Phase::Running,units:vec![crate::timeline::UnitState{id:1,position:None,evidence:Evidence::Unknown}],objects:vec![],ninja:None};
-        assert_eq!(hazards(&a,&a,1.,16.).risk,Risk::Unknown);
+        assert_eq!(hazards(&a,&a,1.,16.,Physics::default()).risk,Risk::Unknown);
         assert!(relative_distance(Point::new(0.,0.),Point::new(100.,0.),Point::new(100.,0.),Point::new(0.,0.))<0.01);
     }
     #[test]fn jump_and_terrain(){

@@ -100,7 +100,14 @@ impl Drone {
     fn miss(&mut self,now:f64,running:bool){
         self.visible=false;
         if running&&self.coasting(now){self.occluded=true;}
-        else{self.stop();}
+        else{
+            // A long occlusion invalidates phase/velocity, not the known
+            // lane or the last visible orientation. Keep identity context.
+            let orientation=self.orientation;
+            let heading=self.heading;
+            self.stop();
+            self.orientation=orientation;self.heading=heading;
+        }
     }
     pub fn predicted(&self,horizon:f32)->Option<Point>{
         if !self.visible||self.samples.len()<4||self.velocity.distance(Point::default())<1.{return None;}
@@ -265,7 +272,7 @@ impl Level {
                 if continuous{
                     if error>gate&&local>gate{return f64::INFINITY;}
                     if d.orientation.horizontal&&(p.y-d.position.y).abs()>20.*s{return f64::INFINITY;}
-                    let orientation=d.orientation.cost(headings[j],turns[i]||near_encounter,local<15.*s);
+                    let orientation=d.orientation.cost(headings[j],turns[i],near_encounter||local<15.*s);
                     // Weak geometric continuity; no learned route distance or
                     // periodic phase in live identity association.
                     let geometry=(error.min(local+12.*s)/s.max(0.15))*0.45;
@@ -277,7 +284,7 @@ impl Level {
                     (geometry+orientation+dot_error) as f64
                 }else{
                     if local>gate{return f64::INFINITY;}
-                    (local/s.max(0.15)) as f64
+                    (local/s.max(0.15)+0.4*d.orientation.cost(headings[j],false,true)) as f64
                 }
             }).collect()
         }).collect();
@@ -339,20 +346,24 @@ impl Level {
 /// Solve isolated horizontal corridors in sorted spatial order, retaining
 /// gaps for occluded units. The down pose does not alter corridor membership.
 /// Other/ambiguous geometry falls back to global one-to-one assignment.
-fn assign_corridors(drones:&[Drone],obs:&[Point],cost:&[Vec<f64>],s:f32,now:f64)->Vec<Option<usize>>{
+fn assign_corridors(drones:&[Drone],obs:&[Point],cost:&[Vec<f64>],s:f32,_now:f64)->Vec<Option<usize>>{
     let horizontal=|d:&Drone|d.orientation.horizontal||
         (d.association_velocity.x.abs()>2.*d.association_velocity.y.abs()&&d.association_velocity.x.abs()>8.*s);
     let mut remaining=cost.to_vec();let mut result=vec![None;drones.len()];
     let mut reserved=vec![false;drones.len()];
     for i in 0..drones.len(){
-        if reserved[i]||!drones[i].coasting(now)||!horizontal(&drones[i]){continue;}
+        if reserved[i]||!horizontal(&drones[i]){continue;}
         let y=drones[i].position.y;
-        let mut rows:Vec<_>=drones.iter().enumerate().filter(|(k,d)|!reserved[*k]&&d.coasting(now)&&horizontal(d)&&(d.position.y-y).abs()<=10.*s).map(|(k,_)|k).collect();
+        let mut rows:Vec<_>=drones.iter().enumerate().filter(|(k,d)|!reserved[*k]&&horizontal(d)&&(d.position.y-y).abs()<=10.*s).map(|(k,_)|k).collect();
         if rows.len()<2{continue;}
         // Don't reserve a row if an unrelated track could occupy that band.
         if drones.iter().enumerate().any(|(k,d)|!rows.contains(&k)&&(d.position.y-y).abs()<24.*s){continue;}
         let mut cols:Vec<_>=obs.iter().enumerate().filter(|(_,p)|(p.y-y).abs()<16.*s).map(|(k,_)|k).collect();
-        rows.sort_by(|&a,&b|drones[a].position.x.total_cmp(&drones[b].position.x));
+        // A calibrated row that has not changed vertical bands keeps its
+        // original left-to-right rank, even during extended occlusion.
+        let same_initial_row=rows.iter().all(|&r|(drones[r].initial.y-y).abs()<=15.*s);
+        if same_initial_row{rows.sort_by(|&a,&b|drones[a].initial.x.total_cmp(&drones[b].initial.x));}
+        else{rows.sort_by(|&a,&b|drones[a].position.x.total_cmp(&drones[b].position.x));}
         cols.sort_by(|&a,&b|obs[a].x.total_cmp(&obs[b].x));
         let matrix:Vec<Vec<f64>>=rows.iter().map(|&r|cols.iter().map(|&c|remaining[r][c]).collect()).collect();
         let solved=ordered_assign(&matrix,110.,4.);
@@ -427,6 +438,17 @@ mod tests{
         a.last_seen=Some(1.);b.last_seen=Some(1.);
         let obs=[Point::new(55.,100.),Point::new(45.,100.)];
         assert_eq!(assign_corridors(&[a,b],&obs,&[vec![1.,10.],vec![10.,1.]],1.,1.1),vec![Some(1),Some(0)]);
+    }
+    #[test]fn long_occlusion_keeps_original_row_rank(){
+        let mut a=Drone::new(1,Point::new(40.,100.));let mut b=Drone::new(2,Point::new(60.,100.));
+        a.orientation.observe(Some(Point::new(1.,0.)),Point::new(4.,0.),0.1,1.);
+        b.orientation.observe(Some(Point::new(-1.,0.)),Point::new(-4.,0.),0.1,1.);
+        a.last_seen=Some(0.);b.last_seen=Some(1.9);
+        a.miss(2.,true);
+        assert!(a.orientation.horizontal&&!a.visible);
+        b.position.x=30.; // may lie left of a's stale measured position
+        let obs=[Point::new(20.,100.),Point::new(40.,100.)];
+        assert_eq!(assign_corridors(&[a,b],&obs,&[vec![10.,1.],vec![1.,10.]],1.,2.),vec![Some(0),Some(1)]);
     }
     #[test]fn hidden_dot_does_not_add_patrol_sample(){
         let mut l=Level::default();let mut scene=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],

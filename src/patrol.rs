@@ -118,7 +118,8 @@ impl Learner{
                 // consecutive mismatches retire the alignment, not its loop.
                 if self.misses>=4{
                     self.active=None;self.misses=0;
-                    while self.history.len()>4{self.history.pop_front();}
+                    // Keep the continuous history: a changed loop may share
+                    // segments with the old one and must still be able to close.
                 }
             }
         }
@@ -251,6 +252,19 @@ mod tests{
         l.suspend();assert!(!l.patterns.is_empty());assert!(l.predict(15.,0.5).is_none());
         for i in 0..20{let t=20.+i as f64*0.1;l.observe(bounce(t),t,1.);}
         assert!(l.active_pattern().is_some());
+    }
+    #[test]fn retains_distinct_patrols(){
+        let mut l=Learner::default();
+        for i in 0..110{let t=i as f64*0.1;l.observe(bounce(t),t,1.);}
+        assert!(!l.patterns.is_empty());
+        l.suspend();
+        for i in 0..120{
+            let t=20.+i as f64*0.1;
+            let p=square(t);l.observe(Point::new(p.x+250.,p.y+250.),t,1.);
+        }
+        assert!(l.patterns.len()>=2);
+        assert!(l.active_pattern().is_some());
+        assert!(l.patterns.iter().any(|p|p.polyline.iter().all(|q|q.x<110.)));
     }
     #[test]fn learns_square_and_rejects_deviation(){
         let mut l=Learner::default();

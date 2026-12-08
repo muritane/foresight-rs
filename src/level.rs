@@ -107,11 +107,11 @@ pub struct Level {
     pub ninja:Option<Point>,pub spawn:Option<Point>,
     previous_counts:Option<[usize;5]>,stable:u8,absent_dialog:u8,
     last_time:Option<f64>,pub locked:bool,pub raw_drone_count:usize,
-    attempt_start:Option<f64>,
+    attempt_start:Option<f64>,attempt_scale:f32,
 }
 impl Default for Level {
     fn default()->Self{Self{epoch:1,phase:Phase::Calibrating,statics:vec![],drones:vec![],
-        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0,attempt_start:None}}
+        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0,attempt_start:None,attempt_scale:1.}}
 }
 fn points(ds:&[Detection])->Vec<Point>{
     let mut p:Vec<_>=ds.iter().map(ninja::center).collect();
@@ -120,9 +120,9 @@ fn points(ds:&[Detection])->Vec<Point>{
 impl Level {
     pub fn reset(&mut self){let epoch=self.epoch+1;*self=Self::default();self.epoch=epoch;}
     pub fn suspend(&mut self){
-        // A focus/capture gap is not a verified restart. Do not join traces.
-        self.attempt_start=None;
-        for d in &mut self.drones{d.attempts.begin();}
+        // Keep the valid measured opening even if capture is interrupted;
+        // never append a later observation across the interruption.
+        if self.attempt_start.take().is_some(){for d in &mut self.drones{d.attempts.finish(self.attempt_scale);}}
         self.phase=if self.locked{Phase::Unknown}else{Phase::Calibrating};
         self.absent_dialog=0;self.last_time=None;self.ninja=None;
         for d in &mut self.drones{d.stop();d.visible=false;}
@@ -164,7 +164,7 @@ impl Level {
                         o.missing=0;
                     }}
                     // A respawn is a discontinuity, not a velocity sample.
-                    self.attempt_start=Some(now);
+                    self.attempt_start=Some(now);self.attempt_scale=s;
                     for d in &mut self.drones{d.attempts.begin();d.position=d.attempts.best.first().map_or(d.initial,|s|s.position);d.stop();d.visible=false;}
                 }
                 self.phase=Phase::Running;
@@ -303,6 +303,20 @@ mod tests{
         assert_eq!(l.drones.iter().map(|d|d.id).collect::<Vec<_>>(),ids);
         assert!(l.drones[0].position.x<l.drones[1].position.x);
         assert!(l.drones[0].patrol.sample_count()>count);
+    }
+    #[test]fn death_preserves_incomplete_opening(){
+        let mut l=Level::default();
+        let mut scene=Scene{gold:vec![d(20,40)],drones:vec![d(50,100)],
+            dialog:Some(Bounds{x:1,y:1,w:1,h:1}),..Scene::default()};
+        for i in 0..3{l.update(&scene,i as f64*0.1,1.);}
+        scene.dialog=None;
+        for i in 3..23{scene.drones=vec![d(50+(i-3)*3,100)];l.update(&scene,i as f64*0.1,1.);}
+        scene.dialog=Some(Bounds{x:1,y:1,w:1,h:1});l.update(&scene,2.3,1.);
+        assert_eq!(l.phase,Phase::Waiting);
+        assert!(l.drones[0].attempts.duration()>1.5);
+        assert!(l.drones[0].patrol.patterns.is_empty());
+        let n=l.drones[0].attempts.best.len();
+        l.update(&scene,2.4,1.);assert_eq!(l.drones[0].attempts.best.len(),n);
     }
     #[test]fn keeps_static_ids_and_suppresses_paused_motion(){
         let mut l=Level::default();let mut s=Scene{gold:vec![d(20,40)],mines:vec![d(90,40)],

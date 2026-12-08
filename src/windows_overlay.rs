@@ -477,6 +477,7 @@ pub fn run()->Result<(),String>{
                 }else{println!("No black ninja candidate near cursor.");}
             }
         }
+        let previous_phase=level.phase;
         level.update(&scene,now,scale);
         if terrain_epoch!=Some(level.epoch){
             terrain=Some(foresight_rs::terrain::Terrain::new(w as usize,h as usize,(4.*scale).round().max(2.) as usize));
@@ -491,7 +492,7 @@ pub fn run()->Result<(),String>{
             let restored_count=cache.restore(&mut level,w,h,scale);
             if restored_count>0{println!("Restored {} drone models/recordings; synchronizing IDs.",restored_count);}
         }
-        if level.locked&&now-last_save>=1.0{
+        if level.locked&&(now-last_save>=1.0||(previous_phase!=Phase::Waiting&&level.phase==Phase::Waiting)){
             last_save=now;
             cache_dirty|=cache.remember(&level,w,h,scale);
             if cache_dirty&&cache_writable{

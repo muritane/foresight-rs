@@ -48,7 +48,8 @@ pub fn sample_at(samples:&[Sample],t:f64)->Option<Point>{
     if !t.is_finite(){return None;}
     let i=samples.partition_point(|s|s.time<t);
     if i<samples.len()&&(samples[i].time-t).abs()<1e-6{return Some(samples[i].position);}
-    if i==0||i==samples.len(){return None;}
+    if i==samples.len(){return samples.last().filter(|s|(s.time-t).abs()<1e-6).map(|s|s.position);}
+    if i==0{return None;}
     let(a,b)=(samples[i-1],samples[i]);let dt=b.time-a.time;
     if dt<=0.||dt>0.3{return None;}
     let f=((t-a.time)/dt) as f32;

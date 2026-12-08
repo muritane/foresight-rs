@@ -108,7 +108,7 @@ impl Cache{
             for d in &mut merged.drones{
                 if let Some(previous)=old.drones.iter().find(|p|p.id==d.id){
                     if d.patterns.is_empty(){d.patterns=previous.patterns.clone();}
-                    if d.attempt.len()<previous.attempt.len(){d.attempt=previous.attempt.clone();}
+                    if d.attempt.last().map_or(0.,|s|s.time)<previous.attempt.last().map_or(0.,|s|s.time){d.attempt=previous.attempt.clone();}
                 }
             }
             if serde_json::to_vec(old).ok()==serde_json::to_vec(&merged).ok(){return false;}
@@ -135,6 +135,17 @@ impl Cache{
         let mut b=level();b.drones[0].patrol.patterns.clear();assert_eq!(c.restore(&mut b,1920,704,1.),1);
         assert!(!b.drones[0].visible);assert!(b.drones[0].patrol.predict(0.,0.5).is_none());
         b.statics[0].position.x+=20.;assert_eq!(c.restore(&mut b,1920,704,1.),0);
+    }
+    #[test]fn saves_partial_opening_without_closed_loop(){
+        let mut a=level();a.drones[0].patrol.patterns.clear();
+        for i in 0..20{a.drones[0].attempts.record(i as f64*0.1,Point::new(30.+i as f32,80.));}
+        a.drones[0].attempts.finish(1.);
+        let mut c=Cache::default();assert!(c.remember(&a,1920,704,1.));
+        let c:Cache=serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        let mut b=level();b.drones[0].patrol.patterns.clear();
+        assert_eq!(c.restore(&mut b,1920,704,1.),1);
+        assert!(b.drones[0].patrol.patterns.is_empty());
+        assert_eq!(b.drones[0].attempts.best.len(),20);
     }
     #[test]fn json_roundtrip(){
         let mut c=Cache::default();c.remember(&level(),1920,704,1.);

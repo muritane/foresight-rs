@@ -1,3 +1,6 @@
 /target/
 
 /foresight-clean-frame.ppm
+
+/foresight-patrols.json
+/foresight-patrols.tmp

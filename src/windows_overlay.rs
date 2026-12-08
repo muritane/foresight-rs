@@ -214,7 +214,7 @@ fn draw_box(dc:HDC,p:Point,w:f32,h:f32,color:u32){
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.4 | focus Flash Player, then wait for calibration.");
+    println!("Foresight N v0.5 | focus Flash Player, then wait for calibration.");
     println!("F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
     let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2];
     let mut old_keys=[false;12];
@@ -228,6 +228,14 @@ pub fn run()->Result<(),String>{
     let mut buffers:Option<(Dib,Dib)>=None;
     let mut rgb=Vec::new();
     let mut level=Level::default();
+    let cache_path=std::path::Path::new("foresight-patrols.json");
+    let (mut cache,cache_writable)=match foresight_rs::patrol_store::Cache::load(cache_path){
+        Ok(c)=>(c,true),Err(e)=>{eprintln!("Patrol cache unavailable: {e}; disk writes disabled.");(foresight_rs::patrol_store::Cache::default(),false)}
+    };
+    let mut restored_epoch=None;
+    let mut restored_count=0usize;
+    let mut last_save=0.0f64;
+    let mut cache_dirty=false;
     let spec=ninja::NinjaSpec::default();
     let clock=Instant::now();
     loop{
@@ -243,7 +251,7 @@ pub fn run()->Result<(),String>{
         let pressed=std::array::from_fn::<bool,12,_>(|i|current[i]&&!old_keys[i]);
         old_keys=current;
         let foreground=unsafe{GetForegroundWindow()};
-        if pressed[9]{return Ok(());}
+        if pressed[9]{if cache_dirty&&cache_writable{if let Err(e)=cache.save(cache_path){eprintln!("Cache save failed: {e}");}}return Ok(());}
         if !target.is_null()&&unsafe{IsWindow(target)}==0{target=null_mut();}
         if !foreground.is_null()&&foreground!=overlay.0
             &&(pressed[7]||(target.is_null()&&matches_game(foreground))){
@@ -316,6 +324,18 @@ pub fn run()->Result<(),String>{
             }
         }
         level.update(&scene,now,scale);
+        if level.locked&&restored_epoch!=Some(level.epoch){
+            restored_epoch=Some(level.epoch);
+            restored_count=cache.restore(&mut level,w,h,scale);
+            if restored_count>0{println!("Restored {} learned drone patrols; synchronizing IDs.",restored_count);}
+        }
+        if level.locked&&now-last_save>=1.0{
+            last_save=now;
+            cache_dirty|=cache.remember(&level,w,h,scale);
+            if cache_dirty&&cache_writable{
+                match cache.save(cache_path){Ok(())=>cache_dirty=false,Err(e)=>eprintln!("Cache save failed: {e}")}
+            }
+        }
         if pressed[5]{
             if let Some(p)=cursor(x,y,w,h){
                 selected=level.statics.iter().filter(|o|!o.collected&&o.kind!=Kind::Mine)
@@ -352,9 +372,17 @@ pub fn run()->Result<(),String>{
                     let color=if d.patrol.active_index()==Some(i){0x0076df46}else{0x00a5a58a};
                     for pair in p.polyline.windows(2){line(dc,pair[0],pair[1],color,2);}
                 }
-                if patrol_display==2&&d.patrol.active_index().is_none(){
-                    for pair in d.patrol.observed_polyline().windows(2){
-                        line(dc,pair[0],pair[1],0x00d4b68a,1);
+                if patrol_display==2{
+                    for pair in d.patrol.retained_polyline().windows(2){
+                        line(dc,pair[0],pair[1],0x00917d67,1);
+                    }
+                    let trace=d.patrol.observed_polyline();
+                    for pair in trace.windows(2){line(dc,pair[0],pair[1],0x00ffca28,2);}
+                    for (i,p) in trace.iter().enumerate(){
+                        ring(dc,*p,if i==0{4.}else{3.},0x00ffca28,1);
+                    }
+                    if let Some(a)=trace.first(){
+                        label(dc,a.x as i32+4,a.y as i32+5,&format!("D{} trace",d.id),CYAN);
                     }
                 }
             }
@@ -367,7 +395,7 @@ pub fn run()->Result<(),String>{
             let status=if let Some(loop_model)=d.patrol.active_pattern(){
                 format!("D{} / {:.1}s",d.id,loop_model.period)
             }else if !d.patrol.patterns.is_empty(){format!("D{} / syncing",d.id)}
-            else{format!("D{} / learning",d.id)};
+            else{format!("D{} / learning {:.1}s",d.id,d.patrol.observed_seconds())};
             label(dc,p.x as i32+8,p.y as i32-25,&status,CYAN);
             if level.phase==Phase::Running{
                 let future=d.patrol.future_polyline(now,0.8,16);
@@ -402,11 +430,12 @@ pub fn run()->Result<(),String>{
         let remaining=level.count(Kind::Gold);
         let total=level.statics.iter().filter(|o|o.kind==Kind::Gold).count();
         let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
+        let matched=level.drones.iter().filter(|d|d.visible).count();
         let mode=if desktop_capture{"hidden capture"}else{"PrintWindow"};
-        label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} / learned {} / mines {} / {} / scale {:.2}",
-            level.epoch,level.phase.name(),remaining,total,level.drones.len(),learned,level.count(Kind::Mine),mode,scale),WHITE);
-        label(dc,12,31,"Cyan body | red clearance | green confirmed loop | gray retained | orange forecast",WHITE);
-        label(dc,12,50,"F2 patrol display | F11 reset | F3 capture | F4 mode | F7 ninja | F8 target | X guide",WHITE);
+        label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {}/{} / learned {} / restored {} / mines {} / {} / scale {:.2}",
+            level.epoch,level.phase.name(),remaining,total,matched,level.drones.len(),learned,restored_count,level.count(Kind::Mine),mode,scale),WHITE);
+        label(dc,12,31,"Cyan trace + vertices | green synced loop | gray retained | orange forecast | red clearance",WHITE);
+        label(dc,12,50,"F2 traces | F11 recalibrate + reload | F3 capture | F4 mode | F7 ninja | F8 target | X guide",WHITE);
         if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         if !active{

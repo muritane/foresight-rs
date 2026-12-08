@@ -3,6 +3,7 @@
 use crate::{Point,ninja::{self,Scene},vision::Detection};
 use std::collections::VecDeque;
 use crate::patrol::Learner;
+use crate::assignment::assign;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase { Calibrating, Waiting, Running, Unknown }
@@ -12,7 +13,7 @@ impl Phase {
         Self::Running=>"RUNNING",Self::Unknown=>"UNKNOWN",
     } }
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub enum Kind { Gold, Mine, Door, Switch }
 #[derive(Clone,Debug)]
 pub struct StaticObject {
@@ -26,7 +27,7 @@ pub struct Drone {
     pub patrol:Learner,
 }
 impl Drone {
-    fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
+    pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
         visible:true,samples:VecDeque::new(),observed_min:p,observed_max:p,patrol:Learner::default()}}
     fn stop(&mut self){self.velocity=Point::default();self.samples.clear();self.patrol.suspend();}
     fn observe(&mut self,p:Point,now:f64,s:f32,running:bool){
@@ -120,7 +121,7 @@ impl Level {
                         o.missing=0;
                     }}
                     // A respawn is a discontinuity, not a velocity sample.
-                    for d in &mut self.drones{d.position=d.initial;d.stop();}
+                    for d in &mut self.drones{d.position=d.initial;d.stop();d.visible=false;}
                 }
                 self.phase=Phase::Running;
             }
@@ -146,25 +147,42 @@ impl Level {
                 if o.missing>=5{o.collected=true;}
             }
         }
-        // Stable cardinality and gated, one-to-one matching. Never create IDs
-        // from unmatched live blobs; an occluded object retains its identity.
+        // Global assignment with unmatched hypotheses. A learned path is a
+        // spatial prior, not a hard constraint on changed motion.
         let obs=points(&scene.drones);
-        let mut pairs=Vec::new();
-        for (i,d) in self.drones.iter().enumerate(){
-            let q=if running{d.predicted(dt.clamp(0.,0.2) as f32).unwrap_or(d.position)}else{d.position};
-            let gate=if running{(40.+500.*dt.clamp(0.,0.15) as f32)*s}else{100.*s};
-            for (j,p) in obs.iter().enumerate(){
-                let distance=q.distance(*p);if distance<=gate{pairs.push((distance,i,j));}
-            }
+        let costs:Vec<Vec<f64>>=self.drones.iter().map(|d|{
+            let continuous=running&&d.visible&&!d.samples.is_empty();
+            let forecast=if continuous{
+                d.patrol.predict(now,0.).or_else(||d.predicted(dt.clamp(0.,0.2) as f32))
+            }else{None};
+            let gate=if continuous{(40.+500.*dt.clamp(0.,0.15) as f32)*s}else{100.*s};
+            obs.iter().map(|&p|{
+                let local=d.position.distance(p);
+                let route=d.patrol.route_distance(p);
+                let c=if continuous{
+                    let error=forecast.unwrap_or(d.position).distance(p);
+                    if error>gate&&local>gate{return f64::INFINITY;}
+                    // Keep the live trajectory dominant so novel extensions
+                    // can be learned instead of rejected by the old loop.
+                    error+0.12*route.min(50.*s)
+                }else if route.is_finite(){
+                    if route>30.*s&&local>gate{return f64::INFINITY;}
+                    // After death/occlusion prefer known route geometry.
+                    // Initial anchors are only a weak tie breaker: calibration
+                    // can occur partway through a level.
+                    route+0.12*d.initial.distance(p).min(100.*s)+0.05*local.min(100.*s)
+                }else{
+                    if local>gate{return f64::INFINITY;}
+                    local
+                };
+                (c/s.max(0.15)) as f64
+            }).collect()
+        }).collect();
+        let assignment=assign(&costs,110.,2.0);
+        for (d,j) in self.drones.iter_mut().zip(assignment){
+            if let Some(j)=j{d.observe(obs[j],now,s,running);}
+            else{d.visible=false;d.stop();}
         }
-        pairs.sort_by(|a,b|a.0.total_cmp(&b.0));
-        let mut used=vec![false;obs.len()];
-        for d in &mut self.drones{d.visible=false;}
-        for (_,i,j) in pairs{
-            if self.drones[i].visible||used[j]{continue;}
-            self.drones[i].observe(obs[j],now,s,running);used[j]=true;
-        }
-        for d in &mut self.drones{if !d.visible{d.stop();}}
     }
     pub fn count(&self,k:Kind)->usize{self.statics.iter().filter(|o|o.kind==k&&!o.collected).count()}
     pub fn objective(&self)->Option<&StaticObject>{

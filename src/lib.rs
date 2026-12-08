@@ -3,7 +3,7 @@ pub mod navigation;
 pub mod vision;
 pub mod geometry;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Point { pub x: f32, pub y: f32 }
 impl Point {
     pub const fn new(x: f32, y: f32) -> Self { Self { x, y } }
@@ -17,3 +17,6 @@ pub mod tracking;
 pub mod level;
 
 pub mod patrol;
+
+pub mod assignment;
+pub mod patrol_store;

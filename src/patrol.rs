@@ -3,7 +3,7 @@
 use crate::Point;
 use std::collections::VecDeque;
 
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
 pub struct Sample { pub time:f64, pub position:Point }
 
 fn lerp(a:Point,b:Point,t:f32)->Point{
@@ -42,7 +42,7 @@ fn interpolate(samples:&[Sample],time:f64)->Option<Point>{
     Some(lerp(a.position,b.position,((time-a.time)/dt).clamp(0.,1.) as f32))
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 pub struct Patrol {
     pub period:f64,
     pub polyline:Vec<Point>,
@@ -51,6 +51,9 @@ pub struct Patrol {
     pub fit_error:f32,
 }
 impl Patrol{
+    pub fn distance(&self,p:Point)->f32{
+        self.polyline.windows(2).map(|w|segment_distance(p,w[0],w[1])).fold(f32::INFINITY,f32::min)
+    }
     pub fn at(&self,phase:f64)->Point{
         interpolate(&self.samples,phase.rem_euclid(self.period)).unwrap_or(self.samples[0].position)
     }
@@ -67,18 +70,26 @@ pub struct Learner {
     misses:u8,
     /// Separate display geometry from timed samples used for validation.
     trace:Vec<Point>,
+    retained_trace:Vec<Point>,
 }
 impl Default for Learner{
     fn default()->Self{Self{history:VecDeque::new(),patterns:Vec::new(),active:None,
-        last_search:f64::NEG_INFINITY,misses:0,trace:Vec::new()}}
+        last_search:f64::NEG_INFINITY,misses:0,trace:Vec::new(),retained_trace:Vec::new()}}
 }
 impl Learner{
     pub fn active_index(&self)->Option<usize>{self.active.filter(|_|self.misses==0).map(|a|a.index)}
     pub fn observed_polyline(&self)->&[Point]{&self.trace}
+    pub fn retained_polyline(&self)->&[Point]{&self.retained_trace}
+    pub fn route_distance(&self,p:Point)->f32{
+        self.patterns.iter().map(|r|r.distance(p)).fold(f32::INFINITY,f32::min)
+    }
+    pub fn sample_count(&self)->usize{self.history.len()}
+    pub fn observed_seconds(&self)->f64{self.history.front().zip(self.history.back()).map_or(0.,|(a,b)|b.time-a.time)}
     pub fn active_pattern(&self)->Option<&Patrol>{self.active_index().and_then(|i|self.patterns.get(i))}
     /// Called on pauses, gaps, resets of tracking association. Keep learned
     /// patterns but invalidate their phase and unfinished observed segment.
     pub fn suspend(&mut self){
+        if self.trace.len()>=2{self.retained_trace=std::mem::take(&mut self.trace);}
         self.history.clear();self.active=None;self.misses=0;self.trace.clear();
         self.last_search=f64::NEG_INFINITY;
     }

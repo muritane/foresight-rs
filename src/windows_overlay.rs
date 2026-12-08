@@ -1,9 +1,9 @@
 //! Windows-only capture and click-through GDI overlay.
-use foresight_rs::{Point, motion::MotionModel, ninja, tracking::Tracker};
+use foresight_rs::{Point, ninja, level::{Level,Kind,Phase}};
 use std::{mem::{size_of, zeroed}, ptr::{null, null_mut}, slice, thread, time::{Duration, Instant}};
 use winapi::{
     shared::{minwindef::{LPARAM,LRESULT,UINT,WPARAM},windef::{HBITMAP,HDC,HGDIOBJ,HWND,POINT,RECT}},
-    um::{libloaderapi::GetModuleHandleW,wingdi::*,winuser::*},
+    um::{libloaderapi::GetModuleHandleW,dwmapi::DwmFlush,wingdi::*,winuser::*},
 };
 
 const CYAN:u32=0x00ffca28; // COLORREF: blue, green, red
@@ -118,8 +118,7 @@ impl Dib{
     fn capture(&self,x:i32,y:i32,out:&mut Vec<u8>)->bool{
         let Some(screen)=WindowDc::new(null_mut()) else{return false;};
         unsafe{
-            // SRCCOPY deliberately omits CAPTUREBLT, which includes layered
-            // windows. Capture while the target is foreground.
+            // Caller hides the overlay and flushes composition before desktop capture.
             if BitBlt(self.dc,0,0,self.w,self.h,screen.dc,x,y,SRCCOPY)==0{return false;}
             GdiFlush();
             let bytes=slice::from_raw_parts(self.bits,self.w as usize*self.h as usize*4);
@@ -127,6 +126,22 @@ impl Dib{
             for p in bytes.chunks_exact(4){out.extend_from_slice(&[p[2],p[1],p[0]]);}
         }
         true
+    }
+    fn copy_pixels(&self,out:&mut Vec<u8>){
+        unsafe{
+            GdiFlush();
+            let bytes=slice::from_raw_parts(self.bits,self.w as usize*self.h as usize*4);
+            out.clear();
+            for p in bytes.chunks_exact(4){out.extend_from_slice(&[p[2],p[1],p[0]]);}
+        }
+    }
+    fn capture_window(&self,hwnd:HWND,out:&mut Vec<u8>)->bool{
+        self.clear();
+        // PW_CLIENTONLY: ask the target to paint into our off-screen DIB.
+        // Never sample the overlay window in this mode.
+        if unsafe{PrintWindow(hwnd,self.dc,1)}==0{return false;}
+        self.copy_pixels(out);
+        looks_like_n(out)
     }
     fn clear(&self){
         unsafe{let r=RECT{left:0,top:0,right:self.w,bottom:self.h};
@@ -176,25 +191,43 @@ fn arrow(dc:HDC,a:Point,b:Point,color:u32){
     line(dc,p,b,color,2);line(dc,q,b,color,2);
 }
 
+fn looks_like_n(rgb:&[u8])->bool{
+    // Reject blank/black PrintWindow captures. Classic N is mostly cool gray.
+    let mut gray=0;let mut n=0;
+    for p in rgb.chunks_exact(3).step_by(97){
+        n+=1;
+        if p[0]>=100&&p[0]<=215&&p[0].abs_diff(p[1])<=12&&p[1].abs_diff(p[2])<=24{gray+=1;}
+    }
+    n>0&&gray*4>n
+}
+fn save_frame(w:i32,h:i32,rgb:&[u8])->std::io::Result<()>{
+    use std::io::Write;
+    let mut f=std::fs::File::create("foresight-clean-frame.ppm")?;
+    write!(f,"P6\n{} {}\n255\n",w,h)?;
+    f.write_all(rgb)
+}
+fn draw_box(dc:HDC,p:Point,w:f32,h:f32,color:u32){
+    let a=Point::new(p.x-w/2.,p.y-h/2.);let b=Point::new(p.x+w/2.,p.y-h/2.);
+    let c=Point::new(p.x+w/2.,p.y+h/2.);let d=Point::new(p.x-w/2.,p.y+h/2.);
+    for (a,b) in [(a,b),(b,c),(c,d),(d,a)]{line(dc,a,b,color,2);}
+}
 pub fn run()->Result<(),String>{
-    // Set DPI awareness before creating windows so capture and overlay use physical pixels.
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N overlay: open Flash Player and focus the game.");
-    println!("F10 attach focused window | F7 set origin | F8 target | X guide | F5/F6 scale | F9 overlay | F12 exit");
-    let keys=[VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F12,0x58];
-    let mut old_keys=[false;8];
+    println!("Foresight N v0.3 | focus Flash Player, then wait for calibration.");
+    println!("F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
+    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58];
+    let mut old_keys=[false;11];
     let mut target:HWND=null_mut();
-    let mut active=false;
-    let mut enabled=true;
-    let mut guide=true;
+    let mut active=false;let mut enabled=true;let mut guide=false;
+    let mut desktop_capture=false;
     let mut scale_adjust=1.0f32;
-    let mut origin=None;
-    let mut goal=None;
-    let mut previous_rect=None;
+    let mut selected:Option<usize>=None;
+    let mut previous_rect:Option<(i32,i32,i32,i32)>=None;
     let mut buffers:Option<(Dib,Dib)>=None;
     let mut rgb=Vec::new();
-    let mut tracker=Tracker::default();
+    let mut level=Level::default();
+    let spec=ninja::NinjaSpec::default();
     let clock=Instant::now();
     loop{
         let begin=Instant::now();
@@ -206,103 +239,147 @@ pub fn run()->Result<(),String>{
             }
         }
         let current=keys.map(|k|unsafe{GetAsyncKeyState(k)<0});
-        let pressed=std::array::from_fn::<bool,8,_>(|i|current[i]&&!old_keys[i]);
+        let pressed=std::array::from_fn::<bool,11,_>(|i|current[i]&&!old_keys[i]);
         old_keys=current;
         let foreground=unsafe{GetForegroundWindow()};
-        if pressed[6]{return Ok(());}
+        if pressed[9]{return Ok(());}
         if !target.is_null()&&unsafe{IsWindow(target)}==0{target=null_mut();}
         if !foreground.is_null()&&foreground!=overlay.0
-            && (pressed[5] || (target.is_null()&&matches_game(foreground))){
+            &&(pressed[7]||(target.is_null()&&matches_game(foreground))){
             if target!=foreground{
-                target=foreground;previous_rect=None;tracker.clear();origin=None;goal=None;
+                target=foreground;previous_rect=None;level.reset();selected=None;desktop_capture=false;
                 println!("Attached: {}",title(target));
             }
         }
         if target.is_null()||target!=foreground||unsafe{IsIconic(target)}!=0{
-            if active{overlay.hide();active=false;tracker.clear();}
+            if active{overlay.hide();active=false;level.suspend();}
             thread::sleep(Duration::from_millis(40));continue;
         }
-        if pressed[4]{enabled=!enabled;}
-        if pressed[7]{guide=!guide;}
-        if pressed[0]{scale_adjust=(scale_adjust/1.15).max(0.25);}
-        if pressed[1]{scale_adjust=(scale_adjust*1.15).min(4.);}
+        if pressed[6]{enabled=!enabled;}
+        if pressed[10]{guide=!guide;}
+        if pressed[1]{desktop_capture=!desktop_capture;level.suspend();}
+        if pressed[2]||pressed[3]||pressed[8]{
+            if pressed[2]{scale_adjust=(scale_adjust/1.15).max(0.25);}
+            if pressed[3]{scale_adjust=(scale_adjust*1.15).min(4.);}
+            level.reset();selected=None;
+        }
         if !enabled{
-            if active{overlay.hide();active=false;tracker.clear();}
+            if active{overlay.hide();active=false;level.suspend();}
             thread::sleep(Duration::from_millis(40));continue;
         }
         let Some(rect)=client_rect(target) else{
-            if active{overlay.hide();active=false;tracker.clear();}
+            if active{overlay.hide();active=false;level.suspend();}
             thread::sleep(Duration::from_millis(40));continue;
         };
-        let (x,y,w,h)=rect;
+        let(x,y,w,h)=rect;
         if previous_rect!=Some(rect){
-            // Reset pixel-space state on resize; moving alone preserves local coordinates.
-            if previous_rect.map(|r:(i32,i32,i32,i32)|(r.2,r.3))!=Some((w,h)){
+            if previous_rect.map(|r|(r.2,r.3))!=Some((w,h)){
                 buffers=Some((Dib::new(w,h)?,Dib::new(w,h)?));
-                origin=None;goal=None;tracker.clear();
+                level.reset();selected=None;
             }
-            previous_rect=Some(rect);
-            overlay.hide();active=false;
+            previous_rect=Some(rect);overlay.hide();active=false;
         }
-        let (capture,canvas)=buffers.as_ref().expect("buffers initialized");
-        if !capture.capture(x,y,&mut rgb){
-            overlay.hide();active=false;tracker.clear();
-            thread::sleep(Duration::from_millis(80));continue;
+        let(capture,canvas)=buffers.as_ref().expect("buffers initialized");
+        let mut ok=!desktop_capture&&capture.capture_window(target,&mut rgb);
+        if !ok{
+            // The desktop path must never capture our own visible overlay.
+            // DwmFlush waits for composition of the hidden window.
+            if !desktop_capture{
+                println!("PrintWindow unavailable/blank: using hidden-overlay desktop capture (may flicker). F4 retries.");
+                desktop_capture=true;
+            }
+            overlay.hide();active=false;
+            unsafe{DwmFlush();}
+            ok=capture.capture(x,y,&mut rgb);
+        }
+        if !ok||!looks_like_n(&rgb){
+            overlay.hide();active=false;level.suspend();
+            thread::sleep(Duration::from_millis(100));continue;
+        }
+        if pressed[0]{
+            match save_frame(w,h,&rgb){Ok(())=>println!("Saved foresight-clean-frame.ppm"),Err(e)=>eprintln!("Save failed: {e}")}
         }
         let scale=(w as f32/1920.).min(h as f32/704.).max(0.15)*scale_adjust;
         let scene=ninja::detect(w as usize,h as usize,&rgb,scale);
         let now=clock.elapsed().as_secs_f64();
-        let detections:Vec<_>=scene.drones.iter().map(|d|d.center).collect();
-        tracker.update(&detections,now,(100.*scale).max(12.));
-        if pressed[2]{origin=cursor(x,y,w,h);}
-        if pressed[3]{
+        // A seed selects a real nearby black-player candidate if available;
+        // it does not establish a permanent mouse-coordinate origin.
+        if pressed[4]{
             if let Some(p)=cursor(x,y,w,h){
-                goal=Some(ninja::nearest_gold(&scene,p,32.*scale).unwrap_or(p));guide=true;
+                level.seed_ninja(p);
             }
         }
-        canvas.clear();
-        let dc=canvas.dc;
-        for d in &scene.gold{
-            let r=((d.max.0-d.min.0+1).max(d.max.1-d.min.1+1) as f32*0.75).max(3.);
-            ring(dc,d.center,r,GOLD,1);
+        level.update(&scene,now,scale);
+        if pressed[5]{
+            if let Some(p)=cursor(x,y,w,h){
+                selected=level.statics.iter().filter(|o|!o.collected&&o.kind!=Kind::Mine)
+                    .filter(|o|o.position.distance(p)<55.*scale)
+                    .min_by(|a,b|a.position.distance(p).total_cmp(&b.position.distance(p))).map(|o|o.id);
+                guide=true;
+            }
         }
-        for d in &scene.mines{
-            let r=((d.max.0-d.min.0+1).max(d.max.1-d.min.1+1) as f32*2.0).max(5.);
-            ring(dc,d.center,r,RED,2);
-        }
-        let model=MotionModel{acceleration:Point::default()};
-        for t in tracker.tracks.iter().filter(|t|t.state.time==now){
-            let p=t.state.position;
-            ring(dc,p,(22.*scale).max(5.),CYAN,2);
-            if t.observations>=2 && t.state.velocity.distance(Point::default())>5.*scale{
-                let b=model.at(&t.state,0.35);
-                if b.finite(){
-                    let b=Point::new(b.x.clamp(0.,(w-1) as f32),b.y.clamp(0.,(h-1) as f32));
-                    arrow(dc,p,b,ORANGE);
+        canvas.clear();let dc=canvas.dc;
+        for o in level.statics.iter().filter(|o|!o.collected){
+            let p=o.position;
+            match o.kind{
+                Kind::Gold=>ring(dc,p,(spec.gold_marker*scale).max(3.),GOLD,1),
+                Kind::Mine=>{
+                    ring(dc,p,(spec.mine_body*scale).max(3.),RED,1);
+                    ring(dc,p,(spec.mine_clearance*scale).max(7.),RED,2);
+                    label(dc,p.x as i32+8,p.y as i32-23,&format!("M{}",o.id),RED);
+                }
+                Kind::Door=>{
+                    draw_box(dc,p,48.*scale,48.*scale,BLUE);
+                    label(dc,p.x as i32+8,p.y as i32-25,"EXIT (state unknown)",BLUE);
+                }
+                Kind::Switch=>{
+                    draw_box(dc,p,26.*scale,18.*scale,BLUE);
+                    label(dc,p.x as i32+8,p.y as i32-23,"SWITCH?",BLUE);
                 }
             }
         }
-        if guide{
-            if let Some(p)=origin{ring(dc,p,7.,BLUE,2);}
-            if let Some(p)=goal{
-                ring(dc,p,12.,BLUE,3);
-                label(dc,p.x as i32+12,p.y as i32-15,"TARGET",BLUE);
-                if let Some(a)=origin{arrow(dc,a,p,BLUE);}
+        for d in &level.drones{
+            if !d.visible{continue;}
+            let p=d.position;
+            ring(dc,p,(spec.drone_body*scale).max(4.),CYAN,1);
+            ring(dc,p,(spec.drone_clearance*scale).max(7.),RED,1);
+            label(dc,p.x as i32+8,p.y as i32-25,&format!("D{}",d.id),CYAN);
+            if level.phase==Phase::Running{
+                if let Some(b)=d.predicted(0.25){
+                    if b.finite(){
+                        let b=Point::new(b.x.clamp(0.,(w-1) as f32),b.y.clamp(0.,(h-1) as f32));
+                        arrow(dc,p,b,ORANGE);
+                    }
+                }
             }
         }
-        label(dc,12,12,&format!("FORESIGHT / N | gold {} | cyan drones {} | mines {} | scale {:.2}",
-            scene.gold.len(),scene.drones.len(),scene.mines.len(),scale),WHITE);
-        label(dc,12,31,"Estimated rings & 0.35s motion | F7 origin / F8 target / X guide | F5/F6 scale",WHITE);
-        if guide&&goal.is_some(){label(dc,12,50,"Blue = manual bearing, NOT a walkable or jump route",BLUE);}
-        if scene.gold.is_empty()&&scene.drones.is_empty()&&scene.mines.is_empty(){
-            label(dc,12,69,"No matching objects: try a visible N level or adjust scale.",WHITE);
+        if let Some(p)=level.ninja{
+            ring(dc,p,(16.*scale).max(5.),WHITE,2);
+            label(dc,p.x as i32+12,p.y as i32-15,"NINJA?",WHITE);
         }
+        if guide{
+            let goal=selected.and_then(|id|level.statics.iter().find(|o|o.id==id&&!o.collected))
+                .or_else(||level.objective());
+            if let Some(o)=goal{
+                ring(dc,o.position,12.*scale,BLUE,3);
+                if let Some(a)=level.ninja{arrow(dc,a,o.position,BLUE);}
+                label(dc,o.position.x as i32+12,o.position.y as i32+12,"TARGET / bearing only",BLUE);
+            }
+        }
+        let remaining=level.count(Kind::Gold);
+        let total=level.statics.iter().filter(|o|o.kind==Kind::Gold).count();
+        let mode=if desktop_capture{"hidden capture"}else{"PrintWindow"};
+        label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} / mines {} / {} / scale {:.2}",
+            level.epoch,level.phase.name(),remaining,total,level.drones.len(),level.count(Kind::Mine),mode,scale),WHITE);
+        label(dc,12,31,"Cyan = body | red = clearance (not hitbox) | orange = observed motion",WHITE);
+        label(dc,12,50,"F11 recalibrate | F3 clean frame | F4 capture | F7 seed ninja | F8 target | X guide",WHITE);
+        if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
+        else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
             active=true;
         }
         canvas.present(overlay.0);
-        // Keep capture overhead modest and avoid claiming game-tick precision.
-        thread::sleep(Duration::from_millis(65).saturating_sub(begin.elapsed()));
+        thread::sleep(Duration::from_millis(80).saturating_sub(begin.elapsed()));
     }
 }

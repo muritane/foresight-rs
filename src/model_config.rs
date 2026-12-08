@@ -9,12 +9,12 @@ pub const PROFILE:&str="n-classic";
 pub struct Search{
     pub beam_width:usize,pub parent_budget:usize,pub position_resolution:f32,pub velocity_resolution:f32,
     pub diversity_cell:f32,pub per_cell:usize,pub probe_radius:f32,
-    pub horizon_seconds:u32,pub stop_on_goal:bool,
+    pub horizon_seconds:u32,pub stop_on_goal:bool,pub work_ms:u32,
 }
-impl Default for Search{fn default()->Self{Self{beam_width:192,parent_budget:32,position_resolution:8.,velocity_resolution:45.,diversity_cell:28.,per_cell:6,probe_radius:18.,horizon_seconds:60,stop_on_goal:true}}}
+impl Default for Search{fn default()->Self{Self{beam_width:192,parent_budget:384,position_resolution:8.,velocity_resolution:45.,diversity_cell:28.,per_cell:6,probe_radius:18.,horizon_seconds:60,stop_on_goal:true,work_ms:20}}}
 impl Search{
     pub fn validate(self)->Result<Self,String>{
-        if !(1..=60).contains(&self.horizon_seconds)||!(8..=768).contains(&self.beam_width)||!(1..=128).contains(&self.parent_budget)||!(1..=64).contains(&self.per_cell)
+        if !(1..=60).contains(&self.horizon_seconds)||!(8..=768).contains(&self.beam_width)||!(1..=768).contains(&self.parent_budget)||!(1..=100).contains(&self.work_ms)||!(1..=64).contains(&self.per_cell)
           ||[self.position_resolution,self.velocity_resolution,self.diversity_cell,self.probe_radius].iter().any(|v|!v.is_finite()||*v<1.||*v>500.){
             return Err("search settings outside supported bounds".into());
         }Ok(self)

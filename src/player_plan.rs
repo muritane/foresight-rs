@@ -272,6 +272,16 @@ impl Planner{
         else{"expanding"}
     }
     pub fn retained_states(&self)->usize{self.layers.iter().map(|l|l.nodes.len()).sum()}
+    pub fn state_buffer_bytes(&self)->usize{self.layers.iter().map(|l|l.nodes.capacity()*std::mem::size_of::<Node>()).sum()}
+    /// Keep the capture/UI responsive while permitting multiple cheap layers
+    /// per render. Check the soft wall-time budget between small batches.
+    pub fn advance_frame(&mut self){
+        let start=std::time::Instant::now();let mut remaining=self.search.parent_budget;
+        while remaining>0&&!self.done(){
+            let n=remaining.min(8);self.advance(n);remaining-=n;
+            if start.elapsed()>=std::time::Duration::from_millis(self.search.work_ms as u64){break;}
+        }
+    }
     pub fn layer(&self,time:f64)->Option<&Layer>{if time< -1e-6{return None;}self.layers.get((time.max(0.)/DT).round() as usize)}
     fn key(&self,q:State)->Key{
         let s=self.scale;let pos=(self.search.position_resolution*s).max(1.);let vel=(self.search.velocity_resolution*s).max(1.);
@@ -354,7 +364,7 @@ impl Planner{
         }
         Some(q)
     }
-    // Budgeted expansion; previous layers and parent traces remain immutable.
+    // Budgeted expansion; previous layers and parent links remain immutable.
     pub fn advance(&mut self,budget:usize){
         if self.done(){return;}
         let k=self.layers.len()-1;
@@ -448,11 +458,11 @@ impl Planner{
         for _ in 0..35{p.advance(192);if p.completion.is_some(){break;}}
         assert!(p.layers[1].nodes.len()>2);
         let (k,i)=p.completion.expect("round trip");
+        let end=p.layers.len();p.advance(192);assert_eq!(p.layers.len(),end);
         let path=p.path(k,i);
         assert!(path.iter().any(|n|n.state.stage==1));assert_eq!(path.last().unwrap().state.stage,2);
         assert_eq!(p.layers[0].nodes[0].state.p,l.ninja.unwrap());
         assert!(p.done());assert_eq!(p.status(),"exit reached (model)");
-        let end=p.layers.len();p.advance(192);assert_eq!(p.layers.len(),end);
         let traces=p.path_trace(k,i);assert_eq!(traces.len(),k);
         assert!(traces.last().unwrap().1.last().unwrap().distance(path.last().unwrap().state.p)<0.01);
     }

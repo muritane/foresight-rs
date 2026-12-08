@@ -275,6 +275,7 @@ fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Sessi
         line(dc,Point::new(x(0.),y-7.),Point::new(x(p.latest()),y-7.),BLUE,3);
         if let Some((k,_))=p.completion{ring(dc,Point::new(x(k as f64*foresight_rs::player_plan::DT),y-7.),5.,GOLD,2);}
     }
+    for tick in (10..=high.floor() as i32).step_by(10){let px=x(tick as f64);line(dc,Point::new(px,y-3.),Point::new(px,y+4.),WHITE,1);if (tick as f64)<high{label(dc,px as i32-9,y as i32+3,&format!("{tick}"),WHITE);}}
     ring(dc,Point::new(x(0.),y),5.,WHITE,2);
     let offset=session.map_or(0.,|s|s.offset);
     ring(dc,Point::new(x(offset),y),8.,WHITE,3);
@@ -309,7 +310,7 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
         let windows=opportunity::windows_with(s.future_frames(),s.anchor,t,p,scale,physics);
         let left=24.;let right=(w-24).max(25) as f32;
         let y=(h-78).max(0) as f32;
-        let x=|time:f64|left+(right-left)*(time/s.horizon()) as f32;
+        let x=|time:f64|left+(right-left)*((time-s.earliest())/(s.horizon()-s.earliest())) as f32;
         for interval in &windows{
             line(dc,Point::new(x((interval.start-0.05).max(0.)),y),Point::new(x((interval.end+0.05).min(s.horizon())),y),color(interval.status),4);
         }
@@ -349,7 +350,7 @@ fn draw_player_box(dc:HDC,n:&foresight_rs::player_plan::Node,physics:foresight_r
     if n.state.wall!=0{let x=p.x+n.state.wall as f32*(hw+2.);line(dc,Point::new(x,p.y-hh),Point::new(x,p.y+hh),WHITE,3);}
 }
 
-fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool,horizon:f64){
+fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool,horizon:f64,earliest:f64){
     use foresight_rs::player_plan::Risk;
     let color=|r|match r{Risk::Clear=>BLUE,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
     let Some(layer)=plan.layer(time)else{
@@ -391,8 +392,8 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
             label(dc,12,183,&format!("Actions: {}",actions.into_iter().take(7).collect::<Vec<_>>().join(" | ")),WHITE);
         }
     }
-    label(dc,12,145,&format!("PLAYER {:.1}/{:.1}/{:.0}s | {} states | {} retained total | {}",
-        time,plan.latest(),plan.horizon(),layer.nodes.len(),plan.retained_states(),plan.status()),WHITE);
+    label(dc,12,145,&format!("PLAYER {:.1}/{:.1}/{:.0}s | {} states | {} total ({:.2} MiB node buffers) | {}",
+        time,plan.latest(),plan.horizon(),layer.nodes.len(),plan.retained_states(),plan.state_buffer_bytes() as f64/1048576.,plan.status()),WHITE);
     label(dc,12,202,&format!("{} planner | {} cursor origin | {} follow | estimated physics / no inputs sent",keys.name(Action::PlayerPlan),keys.name(Action::PlanOrigin),keys.name(Action::PlanFollow)),WHITE);
     label(dc,12,221,&format!("{} debug | {} attempted / {} rejected / {} merged / {} pruned | red=contact, amber=clearance",keys.name(Action::PlanDebug),layer.attempted,layer.rejected,layer.merged,layer.pruned),WHITE);
     if plan.assumed_origin{label(dc,12,240,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
@@ -400,7 +401,7 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
     if let Some(p)=probe{
         let values=plan.at_probe(p);
         let left=24.;let right=(w-24).max(25) as f32;let y=(h-112).max(0) as f32;
-        let x=|t:f64|left+(right-left)*(t/horizon) as f32;
+        let x=|t:f64|left+(right-left)*((t-earliest)/(horizon-earliest)) as f32;
         line(dc,Point::new(left,y),Point::new(right,y),0x00484848,2);
         for (i,r) in values.iter().enumerate(){if let Some(r)=r{
             let t=i as f64*0.1;
@@ -757,7 +758,7 @@ pub fn run()->Result<(),String>{
                 match result{Ok(p)=>{player_plan=Some(p);plan_follow=true;plan_error=None;s.set_offset(0.);},Err(e)=>{player_plan=None;plan_error=Some(e);}}
             }
             if pressed(Action::PlanFollow){plan_follow=!plan_follow;}
-            if let Some(p)=&mut player_plan{p.advance(p.search.parent_budget);if plan_follow{s.set_offset(p.latest());}}
+            if let Some(p)=&mut player_plan{p.advance_frame();if plan_follow{s.set_offset(p.latest());}}
             if pressed(Action::Probe){probe=cursor(x,y,w,h);}
             if pressed(Action::TimelineBack){plan_follow=false;s.set_offset(s.offset-0.1);}
             if pressed(Action::TimelineForward){plan_follow=false;s.set_offset(s.offset+0.1);}
@@ -801,7 +802,7 @@ pub fn run()->Result<(),String>{
             if model_debug{if let Some(frame)=s.frame(){draw_model_geometry(dc,frame,effective.physics,scale);}}
             label(dc,12,126,&format!("{} | {} reload settings | {} debug",model_key.as_deref().unwrap_or("unseeded"),bindings.name(Action::ModelReload),bindings.name(Action::PlanDebug)),WHITE);
             if let Some(e)=&model_error{label(dc,12,107,&format!("Model config: {e}"),RED);}
-            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug,s.horizon());}
+            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug,s.horizon(),s.earliest());}
             else if let Some(e)=&plan_error{label(dc,12,145,&format!("PLAYER: {e}"),GOLD);}
             else{label(dc,12,145,&format!("{} player reachability | {} cursor origin",bindings.name(Action::PlayerPlan),bindings.name(Action::PlanOrigin)),WHITE);}
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();

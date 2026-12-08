@@ -170,6 +170,15 @@ impl Coverage{
         let p=c.predict(Point::new(90.,20.),Point::new(20.,0.),1.,1.).unwrap();
         assert!(p.distance(Point::new(90.,20.))<6.);
     }
+    #[test]fn repeated_short_route_forecasts_for_full_minute(){
+        let mut c=Coverage::default();
+        for i in 0..400{
+            let k=i%20;let x=if k<=10{k}else{20-k};
+            c.observe(Point::new(x as f32*3.,20.),i as f64*0.1,1.);
+        }
+        let p=c.predict(Point::new(15.,20.),Point::new(120.,0.),60.,1.).unwrap();
+        assert!(p.distance(Point::new(15.,20.))<0.1);
+    }
     #[test]fn unknown_endpoint_is_not_a_turn(){
         let mut c=Coverage::default();
         for i in 0..11{c.observe(Point::new(i as f32*5.,20.),i as f64*0.1,1.);}

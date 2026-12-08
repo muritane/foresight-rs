@@ -4,7 +4,7 @@ use crate::{Point,level::{Level,Kind,Phase},terrain::Terrain};
 use std::collections::VecDeque;
 
 pub const PAST:f64=30.;
-pub const FUTURE:f64=5.;
+pub const FUTURE:f64=60.;
 const STEP:f64=0.1;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Evidence{Observed,Coasting,Forecast,Provisional,Replay,Unknown}
@@ -47,12 +47,20 @@ impl History{
         self.freeze_scaled(level,now,terrain,1.)
     }
     pub fn freeze_scaled(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Option<Session>{
-        if !level.locked||!now.is_finite(){return None;}
-        if level.phase==Phase::Waiting{return Some(restart_session(level,now,terrain,scale));}
-        self.freeze_live(level,now,terrain,scale)
+        self.freeze_for(level,now,terrain,scale,FUTURE)
+    }
+    pub fn freeze_for(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32,horizon:f64)->Option<Session>{
+        if !level.locked||!now.is_finite()||!horizon.is_finite(){return None;}
+        let horizon=horizon.clamp(1.,FUTURE);
+        if level.phase==Phase::Waiting{return Some(restart_session(level,now,terrain,scale,horizon));}
+        self.freeze_live_for(level,now,terrain,scale,horizon)
     }
     pub fn freeze_live(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Option<Session>{
-        if !level.locked||!now.is_finite(){return None;}
+        self.freeze_live_for(level,now,terrain,scale,FUTURE)
+    }
+    pub fn freeze_live_for(&self,level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32,horizon:f64)->Option<Session>{
+        if !level.locked||!now.is_finite()||!horizon.is_finite(){return None;}
+        let horizon=horizon.clamp(1.,FUTURE);
         let anchor=Frame::observed(level,now);
         let mut history:Vec<_>=self.frames.iter().filter(|f|f.time<=now&&now-f.time<=PAST).cloned().collect();
         if history.last().is_some_and(|f|(f.time-now).abs()<1e-6){history.pop();}
@@ -61,7 +69,7 @@ impl History{
         let scale=scale.max(0.15);
         let running=level.phase==Phase::Running||level.world_moving;
         let mut previous:Vec<_>=anchor.units.iter().map(|d|d.position).collect();
-        for k in 1..=(FUTURE/STEP).round() as usize{
+        for k in 1..=(horizon/STEP).round() as usize{
             let ahead=k as f64*STEP;
             let units=level.drones.iter().enumerate().map(|(i,d)|{
                 let mut evidence=Evidence::Unknown;
@@ -93,7 +101,7 @@ impl History{
 }
 /// A hypothetical restart uses the last compatible recorded opening of
 /// each unit. This is not a continuation of the frozen death coordinates.
-fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Session{
+fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32,horizon:f64)->Session{
     let mut objects=Frame::observed(level,now).objects;
     for o in &mut objects{o.collected=false;}
     let alignments:Vec<_>=level.drones.iter().map(|d|{
@@ -105,7 +113,7 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
     let mut previous=vec![None;level.drones.len()];
     let mut exhausted=vec![false;level.drones.len()];
     let mut frames=Vec::new();
-    for k in 0..=(FUTURE/STEP).round() as usize{
+    for k in 0..=(horizon/STEP).round() as usize{
         let t=k as f64*STEP;
         let mut units=Vec::new();
         for (i,d) in level.drones.iter().enumerate(){
@@ -149,13 +157,15 @@ impl Session{
         let q=b.ninja?;let dt=(a.time-b.time) as f32;
         let v=Point::new((p.x-q.x)/dt,(p.y-q.y)/dt);v.finite().then_some(v)
     }
+    pub fn horizon(&self)->f64{self.future.len() as f64*STEP}
     pub fn earliest(&self)->f64{self.history.first().map_or(0.,|f|f.time-self.anchor)}
     pub fn set_offset(&mut self,offset:f64){
-        if offset.is_finite(){self.offset=offset.clamp(self.earliest(),FUTURE);}
+        if offset.is_finite(){self.offset=offset.clamp(self.earliest(),self.horizon());}
     }
     /// Nearest stored state. Never fabricate past motion across missing data.
     /// Returns None for an observation gap > 0.25s.
     pub fn frame(&self)->Option<&Frame>{
+        if self.offset>0.{let k=(self.offset/STEP).round() as usize;return if k==0{self.anchor_frame()}else{self.future.get(k-1)};}
         let target=self.anchor+self.offset;
         let set=if self.offset<=0.{&self.history}else{&self.future};
         let frame=set.iter().min_by(|a,b|(a.time-target).abs().total_cmp(&(b.time-target).abs()))?;
@@ -208,6 +218,15 @@ impl Session{
         let mut h=History::default();let mut l=Level::default();l.locked=true;
         h.record(&l,1.);l.reset();assert!(h.reset_if_changed(l.epoch));assert!(h.frames.is_empty());
     }
+    #[test]fn configurable_horizon_and_scrub(){
+        let mut l=Level::default();l.locked=true;l.phase=Phase::Waiting;
+        let mut s=History::default().freeze_for(&l,0.,None,1.,60.).unwrap();
+        assert_eq!(s.future_frames().len(),600);s.set_offset(59.9);
+        assert!((s.frame().unwrap().time-59.9).abs()<1e-6);
+        s.set_offset(100.);assert_eq!(s.offset,60.);
+        let mut short=History::default().freeze_for(&l,0.,None,1.,12.).unwrap();
+        short.set_offset(60.);assert_eq!(short.offset,12.);
+    }
     #[test]fn synchronized_future_is_frozen(){
         let mut l=Level::default();l.locked=true;l.phase=Phase::Running;
         let mut d=Drone::new(1,Point::new(0.,0.));
@@ -219,5 +238,8 @@ impl Session{
         l.drones[0].patrol.suspend();s.set_offset(1.);
         let f=s.frame().unwrap();assert_eq!(f.units[0].evidence,Evidence::Forecast);
         assert!(f.units[0].position.unwrap().distance(Point::new(55.,0.))<12.);
+        let p=f.units[0].position.unwrap();s.set_offset(57.);
+        let f=s.frame().unwrap();assert_eq!(f.units[0].evidence,Evidence::Forecast);
+        assert!(f.units[0].position.unwrap().distance(p)<0.1);
     }
 }

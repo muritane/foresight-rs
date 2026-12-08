@@ -28,6 +28,8 @@
     "velocity_resolution": 45,
     "diversity_cell": 28,
     "per_cell": 6,
-    "probe_radius": 18
+    "probe_radius": 18,
+    "horizon_seconds": 60,
+    "stop_on_goal": true
   }
 }

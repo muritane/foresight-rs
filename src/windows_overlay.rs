@@ -263,20 +263,24 @@ fn label_units(dc:HDC,units:&[(usize,Point,String,u32)],scale:f32){
         }
     }
 }
-fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>,keys:&Bindings){
+fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>,keys:&Bindings,horizon:f64,plan:Option<&foresight_rs::player_plan::Planner>){
     let left=24.;let right=(w-24).max(25) as f32;let y=(h-24).max(0) as f32;
     // Dedicated overlay band: game remains visible behind color-key areas.
     let low=session.map_or(-foresight_rs::timeline::PAST,|s|s.earliest());
-    let high=foresight_rs::timeline::FUTURE;
+    let high=session.map_or(horizon,|s|s.horizon());
     let x=|t:f64|left+(right-left)*((t-low)/(high-low)) as f32;
     line(dc,Point::new(left,y),Point::new(x(0.),y),CYAN,4);
     line(dc,Point::new(x(0.),y),Point::new(right,y),ORANGE,4);
+    if let Some(p)=plan{
+        line(dc,Point::new(x(0.),y-7.),Point::new(x(p.latest()),y-7.),BLUE,3);
+        if let Some((k,_))=p.completion{ring(dc,Point::new(x(k as f64*foresight_rs::player_plan::DT),y-7.),5.,GOLD,2);}
+    }
     ring(dc,Point::new(x(0.),y),5.,WHITE,2);
     let offset=session.map_or(0.,|s|s.offset);
     ring(dc,Point::new(x(offset),y),8.,WHITE,3);
     label(dc,left as i32,y as i32-23,&format!("{:+.1}s history",low),CYAN);
     label(dc,(x(0.) as i32-22).max(0),y as i32-23,if session.is_some_and(|s|s.restart){"START"}else{"NOW"},WHITE);
-    label(dc,(right as i32-70).max(0),y as i32-23,"+5s model",ORANGE);
+    label(dc,(right as i32-70).max(0),y as i32-23,&format!("+{high:.0}s model"),ORANGE);
     if session.is_none(){
         label(dc,24,h-70,&format!("{} timeline | {} graph | {} areas | {} probe",keys.name(Action::Timeline),keys.name(Action::PatrolGraph),keys.name(Action::OpportunityGrid),keys.name(Action::Probe)),WHITE);
     }else{
@@ -305,9 +309,9 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
         let windows=opportunity::windows_with(s.future_frames(),s.anchor,t,p,scale,physics);
         let left=24.;let right=(w-24).max(25) as f32;
         let y=(h-78).max(0) as f32;
-        let x=|time:f64|left+(right-left)*(time/foresight_rs::timeline::FUTURE) as f32;
+        let x=|time:f64|left+(right-left)*(time/s.horizon()) as f32;
         for interval in &windows{
-            line(dc,Point::new(x((interval.start-0.05).max(0.)),y),Point::new(x((interval.end+0.05).min(foresight_rs::timeline::FUTURE)),y),color(interval.status),4);
+            line(dc,Point::new(x((interval.start-0.05).max(0.)),y),Point::new(x((interval.end+0.05).min(s.horizon())),y),color(interval.status),4);
         }
         let next=windows.iter().find(|i|matches!(i.status,Status::Clear|Status::Tentative)&&i.end>=s.offset.max(0.));
         let msg=next.map_or_else(||"Probe: no known opening in horizon".to_string(),|i|format!("Probe: {:?} {:.1}-{:.1}s (sampled, not reachable guarantee)",i.status,i.start,i.end));
@@ -345,11 +349,11 @@ fn draw_player_box(dc:HDC,n:&foresight_rs::player_plan::Node,physics:foresight_r
     if n.state.wall!=0{let x=p.x+n.state.wall as f32*(hw+2.);line(dc,Point::new(x,p.y-hh),Point::new(x,p.y+hh),WHITE,3);}
 }
 
-fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool){
+fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool,horizon:f64){
     use foresight_rs::player_plan::Risk;
     let color=|r|match r{Risk::Clear=>BLUE,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
     let Some(layer)=plan.layer(time)else{
-        label(dc,12,145,&format!("PLAYER: computed through {:.1}s | selected time not computed",plan.latest()),WHITE);return;
+        label(dc,12,145,&format!("PLAYER: computed through {:.1}s / {:.0}s | {} | selected time not computed",plan.latest(),plan.horizon(),plan.status()),WHITE);return;
     };
     let index=(time.max(0.)/foresight_rs::player_plan::DT).round() as usize;
     if let Some(block)=plan.initial_block{
@@ -374,7 +378,7 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
     }
     if let Some((k,i))=plan.best(time){
         let path=plan.path(k,i);
-        for n in &path{for pair in n.trace.windows(2){line(dc,pair[0],pair[1],color(n.state.risk),2);}}
+        for (risk,trace) in plan.path_trace(k,i).iter(){for pair in trace.windows(2){line(dc,pair[0],pair[1],color(*risk),2);}}
         if let Some(n)=path.last(){
             draw_player_box(dc,n,plan.physics,plan.scale,color(n.state.risk));
             label(dc,n.state.p.x as i32+12,n.state.p.y as i32-20,&format!("NINJA {:.1}s / {}",k as f64*foresight_rs::player_plan::DT,n.action.name()),color(n.state.risk));
@@ -387,8 +391,8 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
             label(dc,12,183,&format!("Actions: {}",actions.into_iter().take(7).collect::<Vec<_>>().join(" | ")),WHITE);
         }
     }
-    label(dc,12,145,&format!("PLAYER {:.1}/{:.1}s | {} states | {} | blue=model-clear amber=conditional gray=unknown",
-        time,plan.latest(),layer.nodes.len(),if plan.done(){"search ended"}else{"expanding"}),WHITE);
+    label(dc,12,145,&format!("PLAYER {:.1}/{:.1}/{:.0}s | {} states | {} retained total | {}",
+        time,plan.latest(),plan.horizon(),layer.nodes.len(),plan.retained_states(),plan.status()),WHITE);
     label(dc,12,202,&format!("{} planner | {} cursor origin | {} follow | estimated physics / no inputs sent",keys.name(Action::PlayerPlan),keys.name(Action::PlanOrigin),keys.name(Action::PlanFollow)),WHITE);
     label(dc,12,221,&format!("{} debug | {} attempted / {} rejected / {} merged / {} pruned | red=contact, amber=clearance",keys.name(Action::PlanDebug),layer.attempted,layer.rejected,layer.merged,layer.pruned),WHITE);
     if plan.assumed_origin{label(dc,12,240,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
@@ -396,11 +400,11 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
     if let Some(p)=probe{
         let values=plan.at_probe(p);
         let left=24.;let right=(w-24).max(25) as f32;let y=(h-112).max(0) as f32;
-        let x=|t:f64|left+(right-left)*(t/foresight_rs::timeline::FUTURE) as f32;
+        let x=|t:f64|left+(right-left)*(t/horizon) as f32;
         line(dc,Point::new(left,y),Point::new(right,y),0x00484848,2);
         for (i,r) in values.iter().enumerate(){if let Some(r)=r{
             let t=i as f64*0.1;
-            line(dc,Point::new(x((t-0.05).max(0.)),y),Point::new(x((t+0.05).min(foresight_rs::timeline::FUTURE)),y),color(*r),5);
+            line(dc,Point::new(x((t-0.05).max(0.)),y),Point::new(x((t+0.05).min(horizon)),y),color(*r),5);
         }}
         let first=values.iter().enumerate().find_map(|(i,r)|r.map(|r|(i,r)));
         let msg=first.map_or("Reachability probe: not found in retained states".into(),|(i,r)|format!("Reachability probe: first {:.1}s {:?} (colored intervals = reached)",i as f64*0.1,r));
@@ -516,7 +520,7 @@ impl Drop for InputMonitor{
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.17 | focus Flash Player, wait at restart dialog, then press JUMP.");
+    println!("Foresight N v0.18 | focus Flash Player, wait at restart dialog, then press JUMP.");
     let binding_path=std::path::Path::new("foresight-keys.json");
     let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
     let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
@@ -720,7 +724,8 @@ pub fn run()->Result<(),String>{
         }
         if pressed(Action::ModelReload){
             match foresight_rs::model_config::Model::resolve(root,model_key.as_deref()){
-                Ok(m)=>{effective=m;model_error=None;player_plan=None;plan_error=None;println!("Model settings reloaded: {:?}",effective);},
+                Ok(m)=>{if m.search.horizon_seconds!=effective.search.horizon_seconds{session=None;session_graph=None;session_terrain=None;probe=None;}
+                    effective=m;model_error=None;player_plan=None;plan_error=None;println!("Model settings reloaded: {:?}",effective);},
                 Err(e)=>{eprintln!("Model settings rejected: {e}");model_error=Some(e);}
             }
         }
@@ -733,7 +738,7 @@ pub fn run()->Result<(),String>{
         if (pressed(Action::Timeline)||pressed(Action::LiveTimeline))&&bootstrap.ready(){
             if session.is_some(){session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;}
             else{
-                session=if pressed(Action::LiveTimeline){history.freeze_live(&level,now,terrain.as_ref(),scale)}else{history.freeze_scaled(&level,now,terrain.as_ref(),scale)};
+                session=if pressed(Action::LiveTimeline){history.freeze_live_for(&level,now,terrain.as_ref(),scale,effective.search.horizon_seconds as f64)}else{history.freeze_for(&level,now,terrain.as_ref(),scale,effective.search.horizon_seconds as f64)};
                 if session.is_some(){session_terrain=terrain.clone();probe=None;session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
             }
         }
@@ -762,7 +767,7 @@ pub fn run()->Result<(),String>{
                     if p.y>=(h-55) as f32{
                         plan_follow=false;
                         let frac=((p.x-24.)/((w-48).max(1) as f32)).clamp(0.,1.);
-                        s.set_offset(s.earliest()+(foresight_rs::timeline::FUTURE-s.earliest())*frac as f64);
+                        s.set_offset(s.earliest()+(s.horizon()-s.earliest())*frac as f64);
                     }
                 }
             }
@@ -796,13 +801,13 @@ pub fn run()->Result<(),String>{
             if model_debug{if let Some(frame)=s.frame(){draw_model_geometry(dc,frame,effective.physics,scale);}}
             label(dc,12,126,&format!("{} | {} reload settings | {} debug",model_key.as_deref().unwrap_or("unseeded"),bindings.name(Action::ModelReload),bindings.name(Action::PlanDebug)),WHITE);
             if let Some(e)=&model_error{label(dc,12,107,&format!("Model config: {e}"),RED);}
-            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug);}
+            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug,s.horizon());}
             else if let Some(e)=&plan_error{label(dc,12,145,&format!("PLAYER: {e}"),GOLD);}
             else{label(dc,12,145,&format!("{} player reachability | {} cursor origin",bindings.name(Action::PlayerPlan),bindings.name(Action::PlanOrigin)),WHITE);}
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
             let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
             label(dc,12,88,&format!("LIVE tracker: {} | {} samples | {} learned | {} refresh inspection",if level.world_moving{"MOVING"}else{"STILL / uncertain"},samples,learned,bindings.name(Action::Timeline)),WHITE);
-            timeline_bar(dc,w,h,Some(s),&bindings);
+            timeline_bar(dc,w,h,Some(s),&bindings,effective.search.horizon_seconds as f64,player_plan.as_ref());
             if !active{
                 unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
                 active=true;
@@ -934,7 +939,7 @@ pub fn run()->Result<(),String>{
         let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
         label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | outline fits {} | {} route edges | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,fitted,edges,samples),WHITE);
         label(dc,12,107,&format!("{} | attempt {} | t={:.2}s | jump {}",bootstrap.status(),level.restart_count,level.attempt_elapsed(now).unwrap_or(0.),bindings.name(Action::GameJump)),WHITE);
-        timeline_bar(dc,w,h,None,&bindings);
+        timeline_bar(dc,w,h,None,&bindings,effective.search.horizon_seconds as f64,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
             active=true;

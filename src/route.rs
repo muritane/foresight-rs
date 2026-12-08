@@ -128,9 +128,16 @@ impl Coverage{
         let &(score,e,axis,len,mut x,velocity)=candidates.first()?;
         if candidates.get(1).is_some_and(|c|c.0-score<tol*0.5){return None;}
         let mut remaining=velocity.abs()*ahead as f32;
+        if !remaining.is_finite(){return None;}
+        // If both end reversals are known, fold arbitrary elapsed travel
+        // into one period in O(1), even for short rapidly repeated routes.
+        if self.endpoint_known(e.b,axis,s)&&self.endpoint_known(e.a,Point::new(-axis.x,-axis.y),s){
+            let phase=(x+velocity*ahead as f32).rem_euclid(2.*len);
+            return Some(along(e.a,axis,if phase<=len{phase}else{2.*len-phase}));
+        }
         let mut dir=velocity.signum();
         // A short observed line can be traversed many times, but bound work.
-        for _ in 0..64{
+        for _ in 0..3{
             let room=if dir>0.{len-x}else{x};
             if remaining<=room{return Some(along(e.a,axis,x+dir*remaining));}
             remaining-=room;

@@ -51,7 +51,7 @@ impl Move{
 #[derive(Clone,Copy,Debug)]
 pub struct State{pub p:Point,pub v:Point,pub grounded:bool,pub wall:i8,pub stage:u8,pub risk:Risk}
 #[derive(Clone,Debug)]
-pub struct Node{pub state:State,pub parent:usize,pub action:Move,pub trace:Vec<Point>}
+pub struct Node{pub state:State,pub parent:usize,pub action:Move}
 pub struct Layer{pub nodes:Vec<Node>,pub attempted:usize,pub rejected:usize,pub merged:usize,pub pruned:usize}
 #[derive(Clone,Copy,Debug)]
 pub struct Goals{pub switch:Point,pub exit:Point}
@@ -224,6 +224,8 @@ pub struct Planner{
     terrain:Terrain,hazards:Vec<Hazards>,
     switch_guide:Option<Guide>,exit_guide:Option<Guide>,
     pending:BTreeMap<Key,Node>,cursor:usize,attempted:usize,rejected:usize,
+    // Only the currently inspected route retains detailed samples.
+    trace_cache:std::cell::RefCell<Option<((usize,usize),Vec<(Risk,Vec<Point>)>)>>,
 }
 impl Planner{
     pub fn new(session:&Session,terrain:&Terrain,origin:Point,velocity:Point,scale:f32,physics:Physics,assumed_origin:bool)->Result<Self,String>{
@@ -245,7 +247,7 @@ impl Planner{
         let switch_guide=goals.map(|g|Guide::new(terrain,g.switch,scale));
         let exit_guide=goals.map(|g|Guide::new(terrain,g.exit,scale));
         let mut hz=Vec::new();let mut prev=anchor;
-        for f in session.future_frames(){hz.push(hazards(prev,f,scale,physics));prev=f;}
+        for f in session.future_frames().iter().take(search.horizon_seconds as usize*10){hz.push(hazards(prev,f,scale,physics));prev=f;}
         let grounded=touch(terrain,p,hw,hh,0.,(4.*scale).max(terrain.step as f32));
         let mut v=Point::new(velocity.x.clamp(-physics.max_run_speed*scale,physics.max_run_speed*scale),
             velocity.y.clamp(-physics.jump_speed*scale,physics.max_fall_speed*scale));
@@ -255,12 +257,21 @@ impl Planner{
         let (initial_risk,initial_block)=assess(&init,p,p,0.,0.,hw,hh);
         risk=risk.max(initial_risk);
         let stage=if goals.is_some_and(|g|contacts_goal(terrain,p,g.switch,physics.switch_radius*scale,scale)){1}else{0};
-        let root=Node{state:State{p,v,grounded,wall:0,stage,risk},parent:0,action:Move::Wait,trace:vec![p]};
+        let root=Node{state:State{p,v,grounded,wall:0,stage,risk},parent:0,action:Move::Wait};
         Ok(Self{layers:vec![Layer{nodes:vec![root],attempted:0,rejected:0,merged:0,pruned:0}],goals,origin:p,assumed_origin,completion:None,stopped:initial_block.is_some(),initial_block,
-            terrain:terrain.clone(),physics,scale,search,hazards:hz,switch_guide,exit_guide,pending:BTreeMap::new(),cursor:0,attempted:0,rejected:0})
+            terrain:terrain.clone(),physics,scale,search,hazards:hz,switch_guide,exit_guide,pending:BTreeMap::new(),cursor:0,attempted:0,rejected:0,trace_cache:std::cell::RefCell::new(None)})
     }
     pub fn latest(&self)->f64{(self.layers.len()-1) as f64*DT}
-    pub fn done(&self)->bool{self.stopped||self.layers.len()>self.hazards.len()}
+    pub fn horizon(&self)->f64{self.hazards.len() as f64*DT}
+    pub fn done(&self)->bool{self.stopped||(self.search.stop_on_goal&&self.completion.is_some())||self.layers.len()>self.hazards.len()}
+    pub fn status(&self)->&'static str{
+        if self.initial_block.is_some(){"root blocked"}
+        else if self.search.stop_on_goal&&self.completion.is_some(){"exit reached (model)"}
+        else if self.stopped{"no retained successor"}
+        else if self.layers.len()>self.hazards.len(){"time limit reached"}
+        else{"expanding"}
+    }
+    pub fn retained_states(&self)->usize{self.layers.iter().map(|l|l.nodes.len()).sum()}
     pub fn layer(&self,time:f64)->Option<&Layer>{if time< -1e-6{return None;}self.layers.get((time.max(0.)/DT).round() as usize)}
     fn key(&self,q:State)->Key{
         let s=self.scale;let pos=(self.search.position_resolution*s).max(1.);let vel=(self.search.velocity_resolution*s).max(1.);
@@ -277,7 +288,7 @@ impl Planner{
         };
         penalty+d
     }
-    fn simulate(&self,mut q:State,m:Move,k:usize)->Option<(State,Vec<Point>)>{
+    fn simulate(&self,mut q:State,m:Move,k:usize,mut trace:Option<&mut Vec<Point>>)->Option<State>{
         if q.stage==2{return None;}
         let t=&self.terrain;let p=self.physics;let s=self.scale;let dt=DT as f32/SUB as f32;
         let hw=p.half_width*s;let hh=p.half_height*s;let h=self.hazards.get(k)?;
@@ -287,7 +298,7 @@ impl Planner{
             else if q.wall!=0{q.v.y= -p.jump_speed*s;q.v.x= -(q.wall as f32)*p.wall_jump_speed*s;}
             else{return None;}
         }
-        let mut trace=vec![q.p];q.risk=q.risk.max(h.risk);
+        if let Some(t)=trace.as_deref_mut(){t.push(q.p);}q.risk=q.risk.max(h.risk);
         for i in 0..SUB{
             let a=q.p;
             let accel=if dir==0.{if q.grounded{p.brake}else{p.air_acceleration*0.25}}else if q.grounded{p.acceleration}else{p.air_acceleration};
@@ -338,10 +349,10 @@ impl Planner{
                 if q.stage==0&&contacts_goal(t,q.p,g.switch,p.switch_radius*s,s){q.stage=1;}
                 if q.stage==1&&contacts_goal(t,q.p,g.exit,p.exit_radius*s,s){q.stage=2;}
             }
-            trace.push(q.p);
+            if let Some(t)=trace.as_deref_mut(){t.push(q.p);}
             if q.stage==2{break;}
         }
-        Some((q,trace))
+        Some(q)
     }
     // Budgeted expansion; previous layers and parent traces remain immutable.
     pub fn advance(&mut self,budget:usize){
@@ -353,8 +364,8 @@ impl Planner{
             let state=self.layers[k].nodes[parent].state;
             for action in Move::ALL{
                 self.attempted+=1;
-                if let Some((state,trace))=self.simulate(state,action,k){
-                    let key=self.key(state);let n=Node{state,parent,action,trace};
+                if let Some(state)=self.simulate(state,action,k,None){
+                    let key=self.key(state);let n=Node{state,parent,action};
                     let replace=self.pending.get(&key).is_none_or(|old|
                         n.state.risk<old.state.risk||(n.state.risk==old.state.risk&&self.score(n.state)<self.score(old.state)));
                     if replace{self.pending.insert(key,n);}
@@ -393,6 +404,23 @@ impl Planner{
             result.push(n);if k==0{break;}i=n.parent;k-=1;}
         result.reverse();result
     }
+    /// Replay only the inspected parent chain using the frozen model. The
+    /// retained graph has no per-edge heap allocations or physics samples.
+    pub fn path_trace(&self,k:usize,i:usize)->std::cell::Ref<'_,Vec<(Risk,Vec<Point>)>>{
+        let needs=self.trace_cache.borrow().as_ref().is_none_or(|(key,_)|*key!=(k,i));
+        if needs{
+            let path=self.path(k,i);let mut traces=Vec::with_capacity(path.len().saturating_sub(1));
+            for (step,pair) in path.windows(2).enumerate(){
+                let mut trace=Vec::with_capacity(SUB+1);
+                if self.simulate(pair[0].state,pair[1].action,step,Some(&mut trace)).is_some(){
+                    // Simplification is display-only, never used for collision checks.
+                    traces.push((pair[1].state.risk,crate::patrol::simplify(&trace,0.5*self.scale)));
+                }
+            }
+            *self.trace_cache.borrow_mut()=Some(((k,i),traces));
+        }
+        std::cell::Ref::map(self.trace_cache.borrow(),|v|&v.as_ref().unwrap().1)
+    }
     pub fn terminal_rejections(&self)->Option<usize>{(self.stopped&&self.initial_block.is_none()).then_some(self.rejected)}
     pub fn at_probe(&self,p:Point)->Vec<Option<Risk>>{
         if self.initial_block.is_some(){return vec![None;self.layers.len()];}
@@ -423,6 +451,19 @@ impl Planner{
         let path=p.path(k,i);
         assert!(path.iter().any(|n|n.state.stage==1));assert_eq!(path.last().unwrap().state.stage,2);
         assert_eq!(p.layers[0].nodes[0].state.p,l.ninja.unwrap());
+        assert!(p.done());assert_eq!(p.status(),"exit reached (model)");
+        let end=p.layers.len();p.advance(192);assert_eq!(p.layers.len(),end);
+        let traces=p.path_trace(k,i);assert_eq!(traces.len(),k);
+        assert!(traces.last().unwrap().1.last().unwrap().distance(path.last().unwrap().state.p)<0.01);
+    }
+    #[test]fn search_runs_beyond_five_seconds_without_goal(){
+        let t=floor();let l=level();
+        let s=History::default().freeze_for(&l,0.,Some(&t),1.,60.).unwrap();
+        let search=crate::model_config::Search{beam_width:8,horizon_seconds:6,..Default::default()};
+        let mut p=Planner::with_search(&s,&t,l.ninja.unwrap(),Point::default(),1.,Physics::default(),false,search).unwrap();
+        for _ in 0..65{p.advance(8);}
+        assert_eq!(p.latest(),6.);assert!(p.done());assert_eq!(p.status(),"time limit reached");
+        assert!(p.retained_states()<=1+60*8);assert!(p.layer(5.5).is_some());
     }
     #[test]fn unknown_hazard_and_swept_crossing(){
         let a=Frame{time:0.,phase:Phase::Running,units:vec![crate::timeline::UnitState{id:1,position:None,evidence:Evidence::Unknown}],objects:vec![],ninja:None};

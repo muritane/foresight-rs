@@ -2,7 +2,11 @@
 //! freezes its anchor and model predictions; it never changes the live tracker.
 use crate::{Point,level::{Level,Kind,Phase},terrain::Terrain};
 use std::collections::VecDeque;
-use crate::encounter::{Body,advance_group};
+use crate::encounter::Body;
+// N drones may overlap: no artificial pair reflection.
+fn advance_independent(bodies:&mut [Option<Body>],dt:f32){
+    for b in bodies.iter_mut().flatten(){b.position.x+=b.velocity.x*dt;b.position.y+=b.velocity.y*dt;}
+}
 
 pub const PAST:f64=30.;
 pub const FUTURE:f64=5.;
@@ -76,9 +80,8 @@ impl History{
         for k in 1..=(FUTURE/STEP).round() as usize{
             let ahead=k as f64*STEP;
             let before=bodies.clone();
-            let turns=advance_group(&mut bodies,STEP as f32,28.*scale);
+            advance_independent(&mut bodies,STEP as f32);
             let units=level.drones.iter().enumerate().map(|(i,d)|{
-                if turns[i]{periodic[i]=false;}
                 let mut evidence=Evidence::Unknown;
                 let mut position=None;
                 if running&&previous[i].is_some(){
@@ -135,10 +138,9 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
     for k in 0..=(FUTURE/STEP).round() as usize{
         let t=k as f64*STEP;
         let before=bodies.clone();
-        let turns=if k>0{advance_group(&mut bodies,STEP as f32,28.*scale)}else{vec![false;bodies.len()]};
+        if k>0{advance_independent(&mut bodies,STEP as f32);}
         let mut units=Vec::new();
         for (i,d) in level.drones.iter().enumerate(){
-            if turns[i]{periodic[i]=false;}
             let mut evidence=Evidence::Unknown;let mut position=None;
             if let Some(p)=d.attempts.position(t){
                 // Recorded prefix takes priority over simulated positions.

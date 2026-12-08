@@ -4,9 +4,9 @@ use crate::{Point,ninja::{self,Scene},vision::Detection};
 use std::collections::VecDeque;
 use crate::patrol::Learner;
 use crate::attempt::AttemptMemory;
-use crate::assignment::{assign,ordered_assign};
-use crate::heading::{HeadingState,unique_visible};
-use crate::encounter::{Body,advance_group};
+use crate::assignment::assign;
+use crate::heading::HeadingState;
+use crate::encounter::Body;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase { Calibrating, Waiting, Running, Unknown }
@@ -29,6 +29,7 @@ pub struct Drone {
     pub last_seen:Option<f64>,pub occluded:bool,pub association_velocity:Point,
     pub heading:Option<Point>,
     pub orientation:HeadingState,pub dot_position:Option<Point>,pub dot_only:bool,
+    pub sprite_scale:Option<f32>,
     association_hypothesis:Option<(f64,Body)>,
     pub observed_min:Point,pub observed_max:Point,
     pub patrol:Learner,
@@ -36,8 +37,8 @@ pub struct Drone {
 }
 impl Drone {
     pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
-        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),heading:None,orientation:HeadingState::default(),dot_position:None,dot_only:false,association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default(),attempts:AttemptMemory::default()}}
-    fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;self.association_hypothesis=None;self.orientation=HeadingState::default();self.heading=None;self.dot_position=None;self.dot_only=false;}
+        visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),heading:None,orientation:HeadingState::default(),dot_position:None,dot_only:false,sprite_scale:None,association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default(),attempts:AttemptMemory::default()}}
+    fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;self.association_hypothesis=None;self.orientation=HeadingState::default();self.heading=None;self.dot_position=None;self.dot_only=false;self.sprite_scale=None;}
     fn observe(&mut self,p:Point,heading:Option<Point>,dot_position:Option<Point>,now:f64,s:f32,running:bool){
         self.visible=true;self.occluded=false;self.association_hypothesis=None;
         self.heading=heading;self.dot_position=dot_position;self.dot_only=false;
@@ -53,14 +54,19 @@ impl Drone {
                         // Recent displacement gives association direction even
                         // when the longer-window display velocity is near zero.
                         let a=if dt>0.25{0.25}else{0.65};
-                        self.association_velocity=if heading.is_some(){self.orientation.velocity().unwrap_or(v)}else{Point::new(self.association_velocity.x*(1.-a)+v.x*a,self.association_velocity.y*(1.-a)+v.y*a)};
+                        // Translation comes from fitted body centers. A dot
+                        // turning is not a measured velocity reversal.
+                        let old=self.association_velocity;
+                        let reversal=old.x*v.x+old.y*v.y<0.&&v.distance(Point::default())>5.*s;
+                        let a=if reversal{0.85}else{a};
+                        self.association_velocity=Point::new(old.x*(1.-a)+v.x*a,old.y*(1.-a)+v.y*a);
                     }
                 }
             }
             self.last_seen=Some(now);
         }
         // Center is the bounding box midpoint, not color centroid (eye motion).
-        if self.position.distance(p)>1.25*s { self.position=p; }
+        self.position=p;
         if !running {return;}
         self.patrol.observe(self.position,now,s);
         self.observed_min.x=self.observed_min.x.min(p.x);
@@ -211,7 +217,7 @@ impl Level {
         // Fixed number of identities. Merged components are not evidence
         // of a reversal, collision or disappearance.
         // Do not sort independently of the corresponding visual headings.
-        let obs:Vec<_>=scene.drones.iter().map(ninja::center).collect();
+        let obs:Vec<_>=scene.drones.iter().enumerate().map(|(i,d)|scene.drone_sprites.get(i).map_or_else(||ninja::center(d),|v|v.center)).collect();
         let headings:Vec<_>=(0..obs.len()).map(|i|scene.drone_headings.get(i).copied().flatten()).collect();
         let dots:Vec<_>=(0..obs.len()).map(|i|scene.drone_dots.get(i).copied().flatten()).collect();
         let moved=!self.previous_drone_centers.is_empty()&&obs.iter().any(|p|{
@@ -228,109 +234,51 @@ impl Level {
         // with a death modal. On a genuinely frozen frame keep the track,
         // but do not append indefinitely many duplicate time samples.
         let tracking=running||self.world_moving;
-        let mut bodies:Vec<_>=self.drones.iter().map(|d|{
-            if !tracking||!d.coasting(now){return None;}
-            // Synchronize last observations to previous frame time.
-            let (t,b)=d.association_hypothesis.or_else(||d.last_seen.map(|t|(t,Body{position:d.position,velocity:d.association_velocity})))?;
-            let elapsed=(now-dt-t).clamp(0.,1.25) as f32;
-            Some(Body{position:Point::new(b.position.x+b.velocity.x*elapsed,b.position.y+b.velocity.y*elapsed),velocity:b.velocity})
-        }).collect();
-        let turns=advance_group(&mut bodies,dt.clamp(0.,0.7) as f32,28.*s);
-        let predicted:Vec<_>=self.drones.iter().enumerate().map(|(i,d)|{
-            if turns[i]{bodies[i].unwrap().position}
-            else if let Some(b)=bodies[i]{
-                // During a gap use the encounter-aware state, not a stale
-                // periodic model that may have learned swapped identities.
-                b.position
-            }else{d.position}
-        }).collect();
-        let mut shared=vec![false;obs.len()];
-        let mut overlap_candidates=vec![Vec::<usize>::new();obs.len()];
-        if tracking&&obs.len()<self.drones.len(){
-            for j in 0..obs.len(){
-                let nearby:Vec<_>=self.drones.iter().enumerate().filter(|(i,d)|
-                    d.coasting(now)&&predicted[*i].distance(obs[j])<32.*s).map(|(i,_)|i).collect();
-                if nearby.len()<2{continue;}
-                // Only flag a shared observation when fewer nearby components
-                // than nearby tracked bodies remain. Keep both identities.
-                let local=obs.iter().filter(|p|nearby.iter().any(|&i|p.distance(predicted[i])<32.*s)).count();
-                if local<nearby.len(){
-                    shared[j]=true;overlap_candidates[j]=nearby;
-                }
-            }
-        }
+        // Pass-through is the profile's observed interaction. A nearby
+        // drone is NOT a reason to reflect velocity or lock spatial rank.
+        let predicted:Vec<_>=self.drones.iter().map(|d|d.association_position(now)).collect();
         let costs:Vec<Vec<f64>>=self.drones.iter().enumerate().map(|(i,d)|{
             let continuous=tracking&&d.coasting(now);
             let elapsed=d.last_seen.map_or(0.,|t|(now-t).clamp(0.,1.25)) as f32;
-            let gate=if continuous{(32.+160.*elapsed.min(0.6))*s}else{100.*s};
-            let near_encounter=self.drones.iter().enumerate().any(|(j,o)|j!=i&&o.coasting(now)&&
-                (o.position.y-d.position.y).abs()<12.*s&&o.position.distance(d.position)<65.*s);
+            let gate=if continuous{(24.+95.*elapsed.min(0.7))*s}else{100.*s};
             obs.iter().enumerate().map(|(j,&p)|{
-                if shared[j]{return f64::INFINITY;}
                 let local=d.position.distance(p);
                 let error=predicted[i].distance(p);
                 if continuous{
                     if error>gate&&local>gate{return f64::INFINITY;}
-                    if d.orientation.horizontal&&(p.y-d.position.y).abs()>20.*s{return f64::INFINITY;}
-                    let orientation=d.orientation.cost(headings[j],turns[i],near_encounter||local<15.*s);
-                    // Weak geometric continuity; no learned route distance or
-                    // periodic phase in live identity association.
-                    let geometry=(error.min(local+12.*s)/s.max(0.15))*0.45;
-                    // The internal dot itself supplies an additional spatial cue.
-                    let dot_error=if let (Some(q),Some(h))=(dots[j],headings[j]){
-                        let expected=Point::new(predicted[i].x+h.x*8.*s,predicted[i].y+h.y*8.*s);
-                        q.distance(expected).min(35.*s)/s.max(0.15)*0.15
+                    // Coupled evidence: the fit gives a complete foreground
+                    // outline and an eye relative to that same body center.
+                    let orientation=d.orientation.cost(headings[j],false,local<12.*s);
+                    let geom=error/s.max(0.15);
+                    let dot_error=if let (Some(q),Some(old))=(dots[j],d.dot_position){
+                        let translation=Point::new(predicted[i].x-d.position.x,predicted[i].y-d.position.y);
+                        let expected=Point::new(old.x+translation.x,old.y+translation.y);
+                        // Allow the eye to rotate at a true turn, without
+                        // making the moving eye itself the body center.
+                        q.distance(expected).min(18.*s)/s.max(0.15)*0.4
                     }else{0.};
-                    (geometry+orientation+dot_error) as f64
+                    (geom+orientation+dot_error) as f64
                 }else{
                     if local>gate{return f64::INFINITY;}
-                    (local/s.max(0.15)+0.4*d.orientation.cost(headings[j],false,true)) as f64
+                    (local/s.max(0.15)+d.orientation.cost(headings[j],false,true)*0.5) as f64
                 }
             }).collect()
         }).collect();
-        let assignment=assign_corridors(&self.drones,&obs,&costs,s,now);
-        // A single visible dot can identify a foreground unit without
-        // measuring the merged body's center. Consume orientation only
-        // when there is a unique compatible identity. All other candidates
-        // remain occluded and keep independent movement hypotheses.
-        let mut dot_updates=vec![None;self.drones.len()];
-        for (j,nearby) in overlap_candidates.iter().enumerate(){
-            let Some(h)=headings[j]else{continue;};
-            let ranked:Vec<_>=nearby.iter().copied().filter(|&i|assignment[i].is_none()).map(|i|
-                (i,self.drones[i].orientation.cost(Some(h),false,true))).collect();
-            // Elimination is only valid if a visible orientation and at
-            // least two competing identity hypotheses existed.
-            if ranked.len()>=2{if let Some(i)=unique_visible(&ranked){
-                if dot_updates[i].is_none(){dot_updates[i]=Some((h,dots[j]));}
-                else{dot_updates[i]=None;}
-            }}
-        }
+        // Full sprites compete for one identity; a hidden unit is an
+        // unmatched row, not a second measurement of the foreground.
+        let assignment=assign(&costs,85.,6.);
         for (i,(d,j)) in self.drones.iter_mut().zip(assignment).enumerate(){
             if let Some(j)=j{
-                let had_hypothesis=d.association_hypothesis.is_some();
                 d.observe(obs[j],headings[j],dots[j],now,s,tracking);
+                d.sprite_scale=scene.drone_sprites.get(j).map(|v|v.scale);
                 if let Some(start)=self.attempt_start{if tracking{d.attempts.record(now-start,obs[j]);}}
-                // A directly observed dot wins over the encounter simulation.
-                if headings[j].is_none()&&(turns[i]||had_hypothesis){
-                    if let Some(b)=bodies[i]{if b.position.distance(obs[j])<12.*s{
-                        d.association_velocity=b.velocity;
-                    }}
-                }
             }else{
                 if tracking{d.miss(now,true);}else{d.visible=false;d.occluded=false;}
-                d.dot_only=false;d.dot_position=None;
+                d.dot_only=false;
                 if d.occluded{
-                    d.association_hypothesis=bodies[i].map(|b|(now,b));
-                    if let Some((h,q))=dot_updates[i]{
-                        d.heading=Some(h);d.dot_position=q;d.dot_only=true;
-                        d.orientation.observe(Some(h),Point::default(),0.,s);
-                        if let Some(v)=d.orientation.velocity(){
-                            d.association_velocity=v;
-                            if let Some((_,b))=&mut d.association_hypothesis{b.velocity=v;}
-                        }
-                    }
+                    d.association_hypothesis=Some((now,Body{position:predicted[i],velocity:d.association_velocity}));
                 }
-                // No estimated or merged-body center enters the measured patrol.
+                // Do not write a hidden estimate into patrol history.
             }
         }
         if self.phase==Phase::Waiting&&self.attempt_start.is_some(){for d in &mut self.drones{d.attempts.checkpoint(s);}}
@@ -343,64 +291,32 @@ impl Level {
     }
 }
 
-/// Solve isolated horizontal corridors in sorted spatial order, retaining
-/// gaps for occluded units. The down pose does not alter corridor membership.
-/// Other/ambiguous geometry falls back to global one-to-one assignment.
-fn assign_corridors(drones:&[Drone],obs:&[Point],cost:&[Vec<f64>],s:f32,_now:f64)->Vec<Option<usize>>{
-    let horizontal=|d:&Drone|d.orientation.horizontal||
-        (d.association_velocity.x.abs()>2.*d.association_velocity.y.abs()&&d.association_velocity.x.abs()>8.*s);
-    let mut remaining=cost.to_vec();let mut result=vec![None;drones.len()];
-    let mut reserved=vec![false;drones.len()];
-    for i in 0..drones.len(){
-        if reserved[i]||!horizontal(&drones[i]){continue;}
-        let y=drones[i].position.y;
-        let mut rows:Vec<_>=drones.iter().enumerate().filter(|(k,d)|!reserved[*k]&&horizontal(d)&&(d.position.y-y).abs()<=10.*s).map(|(k,_)|k).collect();
-        if rows.len()<2{continue;}
-        // Don't reserve a row if an unrelated track could occupy that band.
-        if drones.iter().enumerate().any(|(k,d)|!rows.contains(&k)&&(d.position.y-y).abs()<24.*s){continue;}
-        let mut cols:Vec<_>=obs.iter().enumerate().filter(|(_,p)|(p.y-y).abs()<16.*s).map(|(k,_)|k).collect();
-        // A calibrated row that has not changed vertical bands keeps its
-        // original left-to-right rank, even during extended occlusion.
-        let same_initial_row=rows.iter().all(|&r|(drones[r].initial.y-y).abs()<=15.*s);
-        if same_initial_row{rows.sort_by(|&a,&b|drones[a].initial.x.total_cmp(&drones[b].initial.x));}
-        else{rows.sort_by(|&a,&b|drones[a].position.x.total_cmp(&drones[b].position.x));}
-        cols.sort_by(|&a,&b|obs[a].x.total_cmp(&obs[b].x));
-        let matrix:Vec<Vec<f64>>=rows.iter().map(|&r|cols.iter().map(|&c|remaining[r][c]).collect()).collect();
-        let solved=ordered_assign(&matrix,110.,4.);
-        for (r,c) in rows.iter().copied().zip(solved){
-            result[r]=c.map(|j|cols[j]);reserved[r]=true;remaining[r].fill(f64::INFINITY);
-        }
-        for r in &mut remaining{for &c in &cols{r[c]=f64::INFINITY;}}
-    }
-    for (i,j) in assign(&remaining,110.,4.).into_iter().enumerate(){
-        if !reserved[i]{result[i]=j;}
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests{
     use super::*;
     use crate::ninja::Bounds;
     fn d(x:usize,y:usize)->Detection{Detection{center:Point::new(x as f32,y as f32),area:100,min:(x,y),max:(x,y)}}
-    #[test]fn meeting_drones_keep_order_and_history(){
+    #[test]fn passing_drones_keep_ids_when_one_is_hidden(){
         let mut l=Level::default();
-        let mut s=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],..Scene::default()};
-        for i in 0..3{l.update(&s,i as f64*0.1,1.);}
-        for i in 3..8{
-            let x=(i-2)*6;s.drones=vec![d(20+x,100),d(100-x,100)];
-            l.update(&s,i as f64*0.1,1.);
-        }
+        let mut scene=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],
+            drone_headings:vec![Some(Point::new(1.,0.)),Some(Point::new(-1.,0.))],..Scene::default()};
+        for i in 0..3{l.update(&scene,i as f64*0.1,1.);}
+        for i in 3..8{let x=(i-2)*6;scene.drones=vec![d(20+x,100),d(100-x,100)];l.update(&scene,i as f64*0.1,1.);}
         let ids:Vec<_>=l.drones.iter().map(|d|d.id).collect();
-        let count=l.drones[0].patrol.sample_count();
-        s.drones=vec![d(60,100)];l.update(&s,0.8,1.);
-        assert_eq!(l.drones.len(),2);assert_eq!(l.raw_drone_count,1);
-        assert!(l.drones.iter().all(|d|d.occluded&&!d.visible));
-        assert_eq!(l.drones[0].patrol.sample_count(),count);
-        s.drones=vec![d(48,100),d(72,100)];l.update(&s,0.9,1.);
+        let before=l.drones[1].patrol.sample_count();
+        scene.drones=vec![d(56,100)];scene.drone_headings=vec![Some(Point::new(1.,0.))];
+        l.update(&scene,0.8,1.);
+        assert!(l.drones[0].visible);assert!(l.drones[1].occluded);
+        assert_eq!(l.drones[1].patrol.sample_count(),before);
+        // Keep only the foreground for two more frames, then separate.
+        for i in 9..11{scene.drones=vec![d(56+(i-8)*6,100)];l.update(&scene,i as f64*0.1,1.);}
+        scene.drones=vec![d(46,100),d(74,100)];
+        scene.drone_headings=vec![Some(Point::new(-1.,0.)),Some(Point::new(1.,0.))];
+        l.update(&scene,1.1,1.);
         assert_eq!(l.drones.iter().map(|d|d.id).collect::<Vec<_>>(),ids);
-        assert!(l.drones[0].position.x<l.drones[1].position.x);
-        assert!(l.drones[0].patrol.sample_count()>count);
+        assert!(l.drones.iter().all(|d|d.visible));
+        assert!(l.drones[0].position.x>l.drones[1].position.x);
+        assert!(l.drones[0].association_velocity.x>0.&&l.drones[1].association_velocity.x<0.);
     }
     #[test]fn drone_learning_continues_with_death_dialog(){
         let mut l=Level::default();
@@ -428,39 +344,6 @@ mod tests{
         }
         assert_eq!(l.phase,Phase::Waiting);assert!(l.world_moving);
         assert!(l.drones[0].patrol.sample_count()>15);
-    }
-    #[test]fn corridor_order_survives_down_pose(){
-        let mut a=Drone::new(1,Point::new(40.,100.));let mut b=Drone::new(2,Point::new(60.,100.));
-        a.orientation.observe(Some(Point::new(1.,0.)),Point::new(4.,0.),0.1,1.);
-        b.orientation.observe(Some(Point::new(-1.,0.)),Point::new(-4.,0.),0.1,1.);
-        a.orientation.observe(Some(Point::new(0.,1.)),Point::default(),0.1,1.);
-        b.orientation.observe(Some(Point::new(0.,1.)),Point::default(),0.1,1.);
-        a.last_seen=Some(1.);b.last_seen=Some(1.);
-        let obs=[Point::new(55.,100.),Point::new(45.,100.)];
-        assert_eq!(assign_corridors(&[a,b],&obs,&[vec![1.,10.],vec![10.,1.]],1.,1.1),vec![Some(1),Some(0)]);
-    }
-    #[test]fn long_occlusion_keeps_original_row_rank(){
-        let mut a=Drone::new(1,Point::new(40.,100.));let mut b=Drone::new(2,Point::new(60.,100.));
-        a.orientation.observe(Some(Point::new(1.,0.)),Point::new(4.,0.),0.1,1.);
-        b.orientation.observe(Some(Point::new(-1.,0.)),Point::new(-4.,0.),0.1,1.);
-        a.last_seen=Some(0.);b.last_seen=Some(1.9);
-        a.miss(2.,true);
-        assert!(a.orientation.horizontal&&!a.visible);
-        b.position.x=30.; // may lie left of a's stale measured position
-        let obs=[Point::new(20.,100.),Point::new(40.,100.)];
-        assert_eq!(assign_corridors(&[a,b],&obs,&[vec![10.,1.],vec![1.,10.]],1.,2.),vec![Some(0),Some(1)]);
-    }
-    #[test]fn hidden_dot_does_not_add_patrol_sample(){
-        let mut l=Level::default();let mut scene=Scene{gold:vec![d(20,40)],drones:vec![d(20,100),d(100,100)],
-            drone_headings:vec![Some(Point::new(1.,0.)),Some(Point::new(-1.,0.))],..Scene::default()};
-        for i in 0..3{l.update(&scene,i as f64*0.1,1.);}
-        for i in 3..8{let x=(i-2)*6;scene.drones=vec![d(20+x,100),d(100-x,100)];l.update(&scene,i as f64*0.1,1.);}
-        let before:Vec<_>=l.drones.iter().map(|d|d.patrol.sample_count()).collect();
-        scene.drones=vec![d(60,100)];scene.drone_headings=vec![Some(Point::new(1.,0.))];
-        l.update(&scene,0.8,1.);
-        assert_eq!(l.drones.len(),2);
-        assert_eq!(l.drones.iter().map(|d|d.patrol.sample_count()).collect::<Vec<_>>(),before);
-        assert!(l.drones.iter().filter(|d|d.dot_only).count()<=1);
     }
     #[test]fn death_preserves_incomplete_opening(){
         let mut l=Level::default();

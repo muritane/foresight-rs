@@ -52,9 +52,9 @@ impl HeadingState{
         if self.horizontal&&down(h){return if self.turning||encounter||near{1.}else{8.};}
         let Some(expected)=self.expected()else{return 0.;};
         let same=dot(expected,h).clamp(-1.,1.);
-        if same>0.7{return if encounter&&self.horizontal&&!self.turning{8.}else{0.};}
+        if same>0.7{return 0.;}
         if self.horizontal&&lateral(h)&&same< -0.7{
-            return if self.turning{32.}else if encounter{0.}else if near{12.}else{32.};
+            return if self.turning{32.}else if near{16.}else{36.};
         }
         (1.-same)*18.
     }

@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.12.0 — coupled octagonal body and dot tracking
+
+The previous non-passing corridor assumption was wrong for the reported pass-through behavior. Live association no longer imposes fixed spatial order or simulates inter-drone bounces; the forecast likewise permits overlap (terrain handling remains approximate). A real observed turn is permitted. Measured center displacement sets translation; eye orientation and its rotation provide independent matching evidence, not forced velocity reversal.
+
+The new sprite detector fits the eight-sided dark outline and cyan interior together. A cyan connected component only proposes a center; candidate centers are also reconstructed from nearby isolated dark eyes when a component is clipped. A fit must have support around nearly the whole outline and across the cyan interior. The eye is associated with that fitted center; multiple possible eyes invalidate the fit. In an overlap, a complete foreground sprite remains a valid observation, while the other drone is kept as an unmatched, coasting identity. No synthetic hidden position enters patrol history. The global matcher compares body prediction, coupled orientation and eye location, permits unmatched tracks and withholds near-tied assignments. A completely obscured unit cannot be identified from its pixels; long/ambiguous gaps still limit recovery.
+
+Cyan octagons now show the fitted body (not a collision hitbox), white marks show the paired eye, and gray marks denote estimated hidden states. The HUD shows outline-fit count. A new cache, foresight-patrols-v6.json, isolates this change from previously swapped paths. Prior files are untouched. Tests include rasterized overlapping sprites and a pass-through with one hidden drone. Live capture is still subject to sampling rate and sprite palette/scale accuracy.
+
 ## v0.11.0 — orientation-first association and hidden-unit hypotheses
 
 The dark dot is now a tracked visual feature with its own image coordinates and facing state. For horizontal drones, left/right → downward-facing → opposite lateral facing is modeled as a turn; a downward dot does not imply downward translation or change the horizontal corridor. Substantial measured vertical translation can invalidate the corridor. The association cost prioritizes heading/turn state and nearby motion, with no learned patrol or periodic phase used for live identity matching. At restart, the recorded opening anchor is still used.

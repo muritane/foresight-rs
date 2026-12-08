@@ -33,6 +33,7 @@ pub struct Scene {
     /// Parallel to drones; None means the internal dot was ambiguous.
     pub drone_headings:Vec<Option<Point>>,
     pub drone_dots:Vec<Option<Point>>,
+    pub drone_sprites:Vec<crate::sprite::Sprite>,
     pub doors:Vec<Detection>,pub switches:Vec<Detection>,
     pub ninja_candidates:Vec<Point>,pub dialog:Option<Bounds>,
 }
@@ -129,15 +130,15 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     let modal=dialog(w,h,rgb,s);
     let usable=|d:&Detection| !modal.is_some_and(|b|b.contains(center(d)));
     let components=|color,tolerance|ColorProfile{rgb:color,tolerance,min_area:2}.detect(w,h,rgb);
-    let drones:Vec<_>=components([122,204,229],25).into_iter()
-        .filter(|d|usable(d)&&sized(d,s,20.,38.,0.52)).collect();
+    let cyan_components=components([122,204,229],25);
     let gold=components([220,175,25],45).into_iter()
         .filter(|d|usable(d)&&sized(d,s,7.,17.,0.62)).collect();
     let darks=components([45,45,45],45);
     let dots=components([0,0,0],60);
-    let features:Vec<_>=drones.iter().map(|d|dot_observation(d,&dots)).collect();
-    let drone_headings=features.iter().map(|f|f.map(|(_,h)|h)).collect();
-    let drone_dots=features.iter().map(|f|f.map(|(p,_)|p)).collect();
+    let drone_sprites:Vec<_>=crate::sprite::detect(w,h,rgb,&cyan_components,&dots,s).into_iter().filter(|v|usable(&v.body)).collect();
+    let drones:Vec<_>=drone_sprites.iter().map(|v|v.body).collect();
+    let drone_headings=drone_sprites.iter().map(|v|v.heading).collect();
+    let drone_dots=drone_sprites.iter().map(|v|v.dot).collect();
     let mines=components([10,10,10],20).into_iter()
         .filter(|d|usable(d)&&sized(d,s,5.,12.,0.45)&&red_near(center(d),w,h,rgb,s)
             && !drones.iter().any(|a|center(a).distance(center(d))<25.*s)).collect();
@@ -164,7 +165,7 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
             ||switches.iter().any(|x|center(x).distance(p)<18.*s){continue;}
         ninja_candidates.push(p);
     }
-    Scene{drones,drone_headings,drone_dots,gold,mines,doors,switches,ninja_candidates,dialog:modal}
+    Scene{drones,drone_headings,drone_dots,drone_sprites,gold,mines,doors,switches,ninja_candidates,dialog:modal}
 }
 pub fn nearest_gold(scene:&Scene,from:Point,within:f32)->Option<Point>{
     scene.gold.iter().map(center).filter(|p|p.distance(from)<=within)
@@ -188,12 +189,12 @@ mod tests{
         let mut rect=|x:usize,y:usize,a:usize,b:usize,c:[u8;3]|{
             for yy in y..y+b{for xx in x..x+a{rgb[(yy*w+xx)*3..(yy*w+xx)*3+3].copy_from_slice(&c);}}
         };
-        rect(10,80,28,29,[122,204,229]);rect(80,80,11,11,[220,175,25]);
+        rect(80,80,11,11,[220,175,25]);
         rect(110,80,14,14,[150,25,35]);rect(113,83,8,8,[10,10,10]);
         rect(140,90,3,3,[220,175,25]); // reject tiny yellow noise
         rect(150,120,200,1,[10,10,10]);rect(150,164,200,1,[10,10,10]);
         let s=detect(w,h,&rgb,1.);
-        assert_eq!((s.drones.len(),s.gold.len(),s.mines.len()),(1,1,1));
+        assert_eq!((s.drones.len(),s.gold.len(),s.mines.len()),(0,1,1));
         assert!(s.dialog.is_some());
     }
 }

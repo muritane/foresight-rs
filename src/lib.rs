@@ -32,3 +32,5 @@ pub mod attempt;
 pub mod opportunity;
 
 pub mod heading;
+
+pub mod sprite;

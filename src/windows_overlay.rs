@@ -544,6 +544,9 @@ pub fn run()->Result<(),String>{
             if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
             if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h);}
             draw_reconstruction(dc,s,scale,&spec);
+            let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
+            let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
+            label(dc,12,88,&format!("LIVE tracker: {} | {} samples | {} learned | T refresh inspection",if level.world_moving{"MOVING"}else{"STILL / uncertain"},samples,learned),WHITE);
             timeline_bar(dc,w,h,Some(s));
             if !active{
                 unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
@@ -664,7 +667,8 @@ pub fn run()->Result<(),String>{
         if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         let directed=level.drones.iter().filter(|d|d.visible&&d.heading.is_some()).count();
-        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | learning independent of player",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched),WHITE);
+        let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
+        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,samples),WHITE);
         timeline_bar(dc,w,h,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}

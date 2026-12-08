@@ -211,13 +211,16 @@ impl Level {
             self.previous_drone_centers.iter().map(|q|p.distance(*q)).fold(f32::INFINITY,f32::min)>1.5*s
         });
         if moved{self.last_world_motion=Some(now);}
-        self.previous_drone_centers=obs.clone();
+        // Accumulate small displacements against a reference instead of
+        // resetting it every frame; slow visible motion must still count.
+        if moved||self.previous_drone_centers.len()!=obs.len()||self.previous_drone_centers.is_empty(){
+            self.previous_drone_centers=obs.clone();
+        }
         self.world_moving=self.last_world_motion.is_some_and(|t|now-t<=0.5);
         // Sample during a running attempt or actual visible movement, even
         // with a death modal. On a genuinely frozen frame keep the track,
         // but do not append indefinitely many duplicate time samples.
         let tracking=running||self.world_moving;
-        if self.phase==Phase::Waiting&&self.attempt_start.is_some(){for d in &mut self.drones{d.attempts.checkpoint(s);}}
         let mut bodies:Vec<_>=self.drones.iter().map(|d|{
             if !tracking||!d.coasting(now){return None;}
             // Synchronize last observations to previous frame time.
@@ -306,6 +309,7 @@ impl Level {
                 // positions are inserted into learning history.
             }
         }
+        if self.phase==Phase::Waiting&&self.attempt_start.is_some(){for d in &mut self.drones{d.attempts.checkpoint(s);}}
     }
     pub fn count(&self,k:Kind)->usize{self.statics.iter().filter(|o|o.kind==k&&!o.collected).count()}
     pub fn objective(&self)->Option<&StaticObject>{
@@ -386,6 +390,19 @@ mod tests{
         assert_eq!(l.phase,Phase::Waiting);assert!(l.world_moving);
         assert!(l.drones[0].patrol.sample_count()>before);
         assert!(l.drones[0].attempts.duration()>1.5);
+    }
+    #[test]fn slow_drone_motion_behind_dialog_is_detected(){
+        let mut l=Level::default();
+        let mut scene=Scene{gold:vec![d(20,40)],drones:vec![d(50,100)],
+            dialog:Some(Bounds{x:1,y:1,w:1,h:1}),..Scene::default()};
+        for i in 0..3{l.update(&scene,i as f64*0.1,1.);}
+        for i in 3..30{
+            scene.drones=vec![d(50+i-2,100)];
+            scene.drone_headings=vec![Some(Point::new(1.,0.))];
+            l.update(&scene,i as f64*0.1,1.);
+        }
+        assert_eq!(l.phase,Phase::Waiting);assert!(l.world_moving);
+        assert!(l.drones[0].patrol.sample_count()>15);
     }
     #[test]fn corridor_order_overrides_pass_through_assignment(){
         let mut a=Drone::new(1,Point::new(40.,100.));let mut b=Drone::new(2,Point::new(60.,100.));

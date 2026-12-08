@@ -1,41 +1,33 @@
 //! Model-based point occupancy and temporal opportunity intervals.
 //! This is not reachability, a collision guarantee, or a movement planner.
-use crate::{Point,terrain::{Terrain,Cell},timeline::{Frame,Evidence},level::Kind};
+use crate::{Point,terrain::Terrain,timeline::Frame,player_plan::{self,Physics,Risk}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Status{Blocked,Clear,Tentative,Unknown}
 pub fn at(frame:&Frame,terrain:Option<&Terrain>,p:Point,scale:f32)->Status{
+    at_with(frame,terrain,p,scale,Physics::default())
+}
+pub fn at_with(frame:&Frame,terrain:Option<&Terrain>,p:Point,scale:f32,physics:Physics)->Status{
     if !p.finite(){return Status::Unknown;}
-    let r=(12.*scale).max(2.);
-    if let Some(t)=terrain{
-        let points=[p,Point::new(p.x-r,p.y),Point::new(p.x+r,p.y),Point::new(p.x,p.y-r),Point::new(p.x,p.y+r)];
-        if points.iter().any(|&q|t.at(q)==Cell::Solid){return Status::Blocked;}
-        if points.iter().any(|&q|t.at(q)!=Cell::Free){return Status::Unknown;}
-    }else{return Status::Unknown;}
-    if frame.objects.iter().any(|o|o.kind==Kind::Mine&&!o.collected&&o.position.distance(p)<(24.+12.)*scale){return Status::Blocked;}
-    let mut uncertain=false;let mut tentative=false;
-    for u in &frame.units{
-        if let Some(q)=u.position{
-            let provisional=matches!(u.evidence,Evidence::Provisional|Evidence::Coasting|Evidence::Replay);
-            let margin=if provisional{12.}else{0.};
-            if q.distance(p)<(32.+12.+margin)*scale{return Status::Blocked;}
-            tentative|=provisional;
-        }else{uncertain=true;}
+    match player_plan::point_risk(frame,terrain,p,scale,physics){
+        None=>Status::Blocked,Some(Risk::Clear)=>Status::Clear,Some(Risk::Conditional)=>Status::Tentative,Some(Risk::Unknown)=>Status::Unknown,
     }
-    if uncertain{Status::Unknown}else if tentative{Status::Tentative}else{Status::Clear}
 }
 #[derive(Clone,Copy,Debug)]
 pub struct Interval{pub start:f64,pub end:f64,pub status:Status}
 pub fn windows(frames:&[Frame],anchor:f64,terrain:Option<&Terrain>,p:Point,scale:f32)->Vec<Interval>{
+    windows_with(frames,anchor,terrain,p,scale,Physics::default())
+}
+pub fn windows_with(frames:&[Frame],anchor:f64,terrain:Option<&Terrain>,p:Point,scale:f32,physics:Physics)->Vec<Interval>{
     let mut result:Vec<Interval>=vec![];
     for f in frames{
-        let time=f.time-anchor;let status=at(f,terrain,p,scale);
+        let time=f.time-anchor;let status=at_with(f,terrain,p,scale,physics);
         if let Some(last)=result.last_mut(){if last.status==status{last.end=time;continue;}}
         result.push(Interval{start:time,end:time,status});
     }
     result
 }
 #[cfg(test)]mod tests{
-    use super::*;use crate::{level::Phase,timeline::UnitState};
+    use super::*;use crate::{level::Phase,timeline::{UnitState,Evidence}};
     #[test]fn unknown_drone_does_not_make_clear_space(){
         let mut t=Terrain::new(100,100,4);let mut rgb=vec![];for _ in 0..10000{rgb.extend_from_slice(&[203,201,209]);}
         t.observe(&rgb);t.observe(&rgb);

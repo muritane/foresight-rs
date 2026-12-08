@@ -24,5 +24,7 @@
   "game_jump": "Z",
   "player_plan": "B",
   "plan_origin": "M",
-  "plan_follow": "CTRL+B"
+  "plan_follow": "CTRL+B",
+  "plan_debug": "V",
+  "model_reload": "U"
 }

@@ -1,0 +1,12 @@
+{
+  "physics": {
+    "drone_contact": 15,
+    "drone_clearance": 26,
+    "mine_contact": 8,
+    "mine_clearance": 20,
+    "uncertain_margin": 8
+  },
+  "search": {
+    "beam_width": 256
+  }
+}

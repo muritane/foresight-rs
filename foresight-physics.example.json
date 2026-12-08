@@ -16,5 +16,7 @@
   "exit_radius": 28,
   "drone_clearance": 32,
   "mine_clearance": 24,
-  "uncertain_margin": 12
+  "uncertain_margin": 12,
+  "drone_contact": 18,
+  "mine_contact": 8
 }

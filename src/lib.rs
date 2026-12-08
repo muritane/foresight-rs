@@ -42,3 +42,5 @@ pub mod bootstrap;
 pub mod keybindings;
 
 pub mod player_plan;
+
+pub mod model_config;

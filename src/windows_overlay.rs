@@ -283,7 +283,7 @@ fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Sessi
         label(dc,24,h-70,&format!("INSPECT {:+.1}s | hold {} over bar or {} / {} | {} anchor | {} live",offset,keys.name(Action::TimelineScrub),keys.name(Action::TimelineBack),keys.name(Action::TimelineForward),keys.name(Action::TimelineHome),keys.name(Action::Timeline)),WHITE);
     }
 }
-fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresight_rs::terrain::Terrain>,probe:Option<Point>,scale:f32,w:i32,h:i32){
+fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresight_rs::terrain::Terrain>,probe:Option<Point>,scale:f32,w:i32,h:i32,physics:foresight_rs::player_plan::Physics){
     use foresight_rs::opportunity::{self,Status};
     let Some(frame)=s.frame()else{return;};
     let color=|status|match status{Status::Blocked=>RED,Status::Clear=>0x0052d860,Status::Tentative=>GOLD,Status::Unknown=>0x00808080};
@@ -292,16 +292,16 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
     for y in (90..(h-85).max(90) as usize).step_by(step){
         for x in (8..w.max(8) as usize).step_by(step){
             let p=Point::new(x as f32,y as f32);
-            let status=opportunity::at(frame,t,p,scale);
+            let status=opportunity::at_with(frame,t,p,scale,physics);
             if matches!(status,Status::Clear|Status::Tentative){ring(dc,p,2.,color(status),1);}
         }
     }
     label(dc,12,69,"Areas: green = model-clear / amber = provisional / no dot = blocked or unknown",WHITE);
     if let Some(p)=probe{
-        let status=opportunity::at(frame,t,p,scale);
+        let status=opportunity::at_with(frame,t,p,scale,physics);
         ring(dc,p,10.,color(status),2);
         label(dc,p.x as i32+12,p.y as i32+12,&format!("PROBE: {:?}",status),color(status));
-        let windows=opportunity::windows(s.future_frames(),s.anchor,t,p,scale);
+        let windows=opportunity::windows_with(s.future_frames(),s.anchor,t,p,scale,physics);
         let left=24.;let right=(w-24).max(25) as f32;
         let y=(h-78).max(0) as f32;
         let x=|time:f64|left+(right-left)*(time/foresight_rs::timeline::FUTURE) as f32;
@@ -314,15 +314,60 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
     }
 }
 
-fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings){
+// Boundary of the player's forbidden center region: hazard circle
+// Minkowski-summed with the axis-aligned player rectangle.
+fn expanded_box(dc:HDC,p:Point,hw:f32,hh:f32,r:f32,color:u32){
+    let mut points=Vec::with_capacity(36);
+    for corner in 0..4{
+        let start=corner as f32*std::f32::consts::FRAC_PI_2;
+        let (x,y)=match corner{0=>(hw,hh),1=>(-hw,hh),2=>(-hw,-hh),_=>(hw,-hh)};
+        for j in 0..=8{let a=start+j as f32*std::f32::consts::FRAC_PI_2/8.;
+            points.push(Point::new(p.x+x+r*a.cos(),p.y+y+r*a.sin()));}
+    }
+    for i in 0..points.len(){line(dc,points[i],points[(i+1)%points.len()],color,1);}
+}
+fn draw_model_geometry(dc:HDC,frame:&foresight_rs::timeline::Frame,physics:foresight_rs::player_plan::Physics,scale:f32){
+    let hw=physics.half_width*scale;let hh=physics.half_height*scale;
+    for z in foresight_rs::player_plan::zones(frame,scale,physics){
+        ring(dc,z.center,z.contact,RED,2);
+        expanded_box(dc,z.center,hw,hh,z.contact,RED);
+        expanded_box(dc,z.center,hw,hh,z.clearance,GOLD);
+    }
+    if let Some(p)=frame.ninja{draw_box(dc,p,hw*2.,hh*2.,WHITE);}
+}
+fn draw_player_box(dc:HDC,n:&foresight_rs::player_plan::Node,physics:foresight_rs::player_plan::Physics,s:f32,color:u32){
+    let p=n.state.p;let hw=physics.half_width*s;let hh=physics.half_height*s;
+    draw_box(dc,p,hw*2.,hh*2.,color);
+    let v=n.state.v;
+    if v.distance(Point::default())>2.{arrow(dc,p,Point::new(p.x+v.x*0.15,p.y+v.y*0.15),color);}
+    if n.state.grounded{line(dc,Point::new(p.x-hw,p.y+hh+2.),Point::new(p.x+hw,p.y+hh+2.),WHITE,3);}
+    if n.state.wall!=0{let x=p.x+n.state.wall as f32*(hw+2.);line(dc,Point::new(x,p.y-hh),Point::new(x,p.y+hh),WHITE,3);}
+}
+
+fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,probe:Option<Point>,w:i32,h:i32,keys:&Bindings,debug:bool){
     use foresight_rs::player_plan::Risk;
     let color=|r|match r{Risk::Clear=>BLUE,Risk::Conditional=>GOLD,Risk::Unknown=>0x00909090};
     let Some(layer)=plan.layer(time)else{
         label(dc,12,145,&format!("PLAYER: computed through {:.1}s | selected time not computed",plan.latest()),WHITE);return;
     };
-    for n in &layer.nodes{ring(dc,n.state.p,2.5,color(n.state.risk),1);}
+    let index=(time.max(0.)/foresight_rs::player_plan::DT).round() as usize;
+    if let Some(block)=plan.initial_block{
+        draw_box(dc,plan.origin,2.*plan.physics.half_width*plan.scale,2.*plan.physics.half_height*plan.scale,RED);
+        line(dc,plan.origin,block.center,RED,2);
+        label(dc,12,145,&format!("ROOT BLOCKED: {:?} {} | body-edge distance {:.1} < contact {:.1} px",block.kind,block.id,block.distance,block.contact),RED);
+        label(dc,12,164,"Check the red contact envelope, seed center or tune profile/level contact radius.",WHITE);return;
+    }
+    for (i,n) in layer.nodes.iter().enumerate(){
+        if debug&&index>0{
+            if let Some(prev)=plan.layers.get(index-1).and_then(|l|l.nodes.get(n.parent)){
+                line(dc,prev.state.p,n.state.p,color(n.state.risk),1);
+            }
+            if i%12==0{let p=n.state.p;let v=n.state.v;if v.distance(Point::default())>2.{arrow(dc,p,Point::new(p.x+v.x*0.07,p.y+v.y*0.07),color(n.state.risk));}}
+        }
+        ring(dc,n.state.p,2.5,color(n.state.risk),1);
+    }
     if let Some(g)=plan.goals{
-        ring(dc,g.switch,10.,GOLD,2);ring(dc,g.exit,12.,BLUE,2);
+        ring(dc,g.switch,plan.physics.switch_radius*plan.scale,GOLD,2);ring(dc,g.exit,plan.physics.exit_radius*plan.scale,BLUE,2);
         label(dc,g.switch.x as i32+12,g.switch.y as i32+5,"1 SWITCH",GOLD);
         label(dc,g.exit.x as i32+12,g.exit.y as i32+5,"2 EXIT",BLUE);
     }
@@ -330,7 +375,7 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
         let path=plan.path(k,i);
         for n in &path{for pair in n.trace.windows(2){line(dc,pair[0],pair[1],color(n.state.risk),2);}}
         if let Some(n)=path.last(){
-            ring(dc,n.state.p,10.,color(n.state.risk),3);
+            draw_player_box(dc,n,plan.physics,plan.scale,color(n.state.risk));
             label(dc,n.state.p.x as i32+12,n.state.p.y as i32-20,&format!("NINJA model / {}",n.action.name()),color(n.state.risk));
             let stage=if plan.goals.is_none(){"local only: need one switch and one exit"}else{match n.state.stage{0=>"toward switch",1=>"switch reached; toward exit",_=>"candidate round trip found"}};
             label(dc,12,164,&format!("{} | {:?} | vx {:.0} vy {:.0} | {}",stage,n.state.risk,n.state.v.x,n.state.v.y,if n.state.grounded{"ground"}else if n.state.wall!=0{"wall"}else{"air"}),WHITE);
@@ -344,7 +389,8 @@ fn draw_player_plan(dc:HDC,plan:&foresight_rs::player_plan::Planner,time:f64,pro
     label(dc,12,145,&format!("PLAYER {:.1}/{:.1}s | {} states | {} | blue=model-clear amber=conditional gray=unknown",
         time,plan.latest(),layer.nodes.len(),if plan.done(){"search ended"}else{"expanding"}),WHITE);
     label(dc,12,202,&format!("{} planner | {} cursor origin | {} follow | estimated physics / no inputs sent",keys.name(Action::PlayerPlan),keys.name(Action::PlanOrigin),keys.name(Action::PlanFollow)),WHITE);
-    if plan.assumed_origin{label(dc,12,221,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
+    label(dc,12,221,&format!("{} debug | {} attempted / {} rejected / {} merged / {} pruned | red=contact, amber=clearance",keys.name(Action::PlanDebug),layer.attempted,layer.rejected,layer.merged,layer.pruned),WHITE);
+    if plan.assumed_origin{label(dc,12,240,"Origin or velocity assumed; all paths are hypothetical.",GOLD);}
     if let Some(p)=probe{
         let values=plan.at_probe(p);
         let left=24.;let right=(w-24).max(25) as f32;let y=(h-112).max(0) as f32;
@@ -468,7 +514,7 @@ impl Drop for InputMonitor{
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.16 | focus Flash Player, wait at restart dialog, then press JUMP.");
+    println!("Foresight N v0.17 | focus Flash Player, wait at restart dialog, then press JUMP.");
     let binding_path=std::path::Path::new("foresight-keys.json");
     let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
     let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
@@ -511,7 +557,14 @@ pub fn run()->Result<(),String>{
     
     let mut last_save=0.0f64;
     let mut cache_dirty=false;
-    let spec=ninja::NinjaSpec::default();
+    let mut spec=ninja::NinjaSpec::default();
+    let root=std::path::Path::new(".");
+    let mut effective=foresight_rs::model_config::Model::default();
+    let mut model_key:Option<String>=None;
+    let mut model_error:Option<String>=None;
+    let mut model_debug=true;
+    if let Err(e)=foresight_rs::model_config::ensure_override(&foresight_rs::model_config::profile_path(root)){eprintln!("Profile override unavailable: {e}");}
+    match foresight_rs::model_config::Model::resolve(root,None){Ok(m)=>effective=m,Err(e)=>model_error=Some(e)}
     let clock=Instant::now();
     let input=InputMonitor::new(bindings.clone(),clock);
     loop{
@@ -560,6 +613,7 @@ pub fn run()->Result<(),String>{
         if pressed(Action::Terrain){terrain_display=!terrain_display;}
         if pressed(Action::PatrolGraph){graph_display=!graph_display;}
         if pressed(Action::OpportunityGrid){opportunity_display=!opportunity_display;}
+        if pressed(Action::PlanDebug){model_debug=!model_debug;}
         if pressed(Action::CaptureMode){desktop_capture=!desktop_capture;level.suspend();bootstrap.interrupt();input.clear();}
         if pressed(Action::ScaleDown)||pressed(Action::ScaleUp)||pressed(Action::Recalibrate){
             if pressed(Action::ScaleDown){scale_adjust=(scale_adjust/1.15).max(0.25);}
@@ -639,6 +693,15 @@ pub fn run()->Result<(),String>{
         if bootstrap.ready()&&level.locked&&restored_epoch!=Some(level.epoch){
             restored_epoch=Some(level.epoch);
             let restored_count=cache.restore(&mut level,w,h,scale);
+            match cache.configuration_key(&level,w,h,scale){
+                Ok(key)=>{
+                    let path=foresight_rs::model_config::level_path(root,&key);
+                    if let Err(e)=foresight_rs::model_config::ensure_override(&path){eprintln!("Level override unavailable: {e}");}
+                    println!("Profile settings: {} | Level settings: {}",foresight_rs::model_config::profile_path(root).display(),path.display());
+                    model_key=Some(key);
+                    match foresight_rs::model_config::Model::resolve(root,model_key.as_deref()){Ok(m)=>{effective=m;model_error=None;},Err(e)=>{effective=foresight_rs::model_config::Model::default();model_error=Some(e);}}
+                },Err(e)=>{model_key=None;effective=foresight_rs::model_config::Model::default();model_error=Some(e);}
+            }
             if restored_count>0{println!("Restored {} drone models/recordings; synchronizing IDs.",restored_count);}
         }
         if bootstrap.ready()&&level.locked&&(now-last_save>=1.0||(previous_phase!=Phase::Waiting&&level.phase==Phase::Waiting)){
@@ -651,6 +714,13 @@ pub fn run()->Result<(),String>{
         if history.reset_if_changed(level.epoch){
             session=None;session_graph=None;session_terrain=None;probe=None;player_plan=None;plan_error=None;graph_update=f64::NEG_INFINITY;
         }
+        if pressed(Action::ModelReload){
+            match foresight_rs::model_config::Model::resolve(root,model_key.as_deref()){
+                Ok(m)=>{effective=m;model_error=None;player_plan=None;plan_error=None;println!("Model settings reloaded: {:?}",effective);},
+                Err(e)=>{eprintln!("Model settings rejected: {e}");model_error=Some(e);}
+            }
+        }
+        spec.drone_clearance=effective.physics.drone_clearance;spec.mine_clearance=effective.physics.mine_clearance;
         history.record(&level,now);
         if now-graph_update>=0.5{
             graph=foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.));
@@ -672,13 +742,13 @@ pub fn run()->Result<(),String>{
                 let result=(||{
                     let p=origin.ok_or("Ninja not found: use cursor origin shortcut in timeline")?;
                     let t=session_terrain.as_ref().ok_or("Terrain unavailable")?;
-                    let physics=foresight_rs::player_plan::Physics::load(std::path::Path::new("foresight-physics.json"))?;
-                    foresight_rs::player_plan::Planner::new(s,t,p,velocity.unwrap_or_default(),scale,physics,manual||velocity.is_none())
+                    if let Some(e)=&model_error{return Err(format!("Model config: {e}"));}
+                    foresight_rs::player_plan::Planner::with_search(s,t,p,velocity.unwrap_or_default(),scale,effective.physics,manual||velocity.is_none(),effective.search)
                 })();
                 match result{Ok(p)=>{player_plan=Some(p);plan_follow=true;plan_error=None;s.set_offset(0.);},Err(e)=>{player_plan=None;plan_error=Some(e);}}
             }
             if pressed(Action::PlanFollow){plan_follow=!plan_follow;}
-            if let Some(p)=&mut player_plan{p.advance(32);if plan_follow{s.set_offset(p.latest());}}
+            if let Some(p)=&mut player_plan{p.advance(p.search.parent_budget);if plan_follow{s.set_offset(p.latest());}}
             if pressed(Action::Probe){probe=cursor(x,y,w,h);}
             if pressed(Action::TimelineBack){plan_follow=false;s.set_offset(s.offset-0.1);}
             if pressed(Action::TimelineForward){plan_follow=false;s.set_offset(s.offset+0.1);}
@@ -717,9 +787,12 @@ pub fn run()->Result<(),String>{
         }
         if let Some(s)=&session{
             if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
-            if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h);}
+            if opportunity_display{draw_opportunities(dc,s,session_terrain.as_ref(),probe,scale,w,h,effective.physics);}
             draw_reconstruction(dc,s,scale,&spec);
-            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings);}
+            if model_debug{if let Some(frame)=s.frame(){draw_model_geometry(dc,frame,effective.physics,scale);}}
+            label(dc,12,126,&format!("{} | {} reload settings | {} debug",model_key.as_deref().unwrap_or("unseeded"),bindings.name(Action::ModelReload),bindings.name(Action::PlanDebug)),WHITE);
+            if let Some(e)=&model_error{label(dc,12,107,&format!("Model config: {e}"),RED);}
+            if let Some(p)=&player_plan{draw_player_plan(dc,p,s.offset,probe,w,h,&bindings,model_debug);}
             else if let Some(e)=&plan_error{label(dc,12,145,&format!("PLAYER: {e}"),GOLD);}
             else{label(dc,12,145,&format!("{} player reachability | {} cursor origin",bindings.name(Action::PlayerPlan),bindings.name(Action::PlanOrigin)),WHITE);}
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();

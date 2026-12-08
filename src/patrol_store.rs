@@ -12,6 +12,7 @@ struct SavedDrone{id:usize,initial:Point,#[serde(default)] initial_heading:Optio
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Entry{
     width:i32,height:i32,scale:f32,landmarks:Vec<Landmark>,drones:Vec<SavedDrone>,
+    #[serde(default)] config_key:Option<String>,
 }
 #[derive(Debug,Serialize,Deserialize)]
 pub struct Cache{version:u32,entries:Vec<Entry>}
@@ -35,7 +36,7 @@ fn valid_entry(e:&Entry)->bool{
         &&e.drones.iter().enumerate().all(|(i,d)|!e.drones[..i].iter().any(|x|x.id==d.id))
 }
 fn signature(level:&Level,w:i32,h:i32,s:f32)->Entry{
-    Entry{width:w,height:h,scale:s,
+    Entry{width:w,height:h,scale:s,config_key:None,
         landmarks:level.statics.iter().map(|o|Landmark{kind:o.kind,position:o.position}).collect(),
         drones:level.drones.iter().map(|d|SavedDrone{id:d.id,initial:d.initial,initial_heading:d.initial_heading,patterns:d.patrol.patterns.clone(),attempt:d.attempts.best.clone(),coverage:d.patrol.coverage.clone()}).collect()}
 }
@@ -57,7 +58,27 @@ fn matches(a:&Entry,b:&Entry)->bool{
     let b:Vec<_>=b.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
     crate::bootstrap::match_formation(&a,&b,scale,25.).is_some()
 }
+// Deterministic visual key from normalized static landmarks and inventory.
+// Cache matching supplies tolerance; once assigned a key never changes on merge.
+fn visual_key(e:&Entry)->String{
+    let mut rows:Vec<_>=e.landmarks.iter().map(|l|{
+        let k=match l.kind{Kind::Gold=>0,Kind::Mine=>1,Kind::Door=>2,Kind::Switch=>3};
+        (k,(l.position.x/e.scale/8.).round() as i32,(l.position.y/e.scale/8.).round() as i32)
+    }).collect();
+    rows.sort_unstable();
+    let mut hash=0xcbf29ce484222325u64;
+    for n in [e.width,e.height,e.drones.len() as i32,rows.len() as i32].into_iter().chain(rows.into_iter().flat_map(|(a,b,c)|[a,b,c])){
+        for byte in n.to_le_bytes(){hash^=byte as u64;hash=hash.wrapping_mul(0x100000001b3);}
+    }
+    format!("level-{hash:016x}")
+}
 impl Cache{
+    pub fn configuration_key(&self,level:&Level,w:i32,h:i32,s:f32)->Result<String,String>{
+        let sig=signature(level,w,h,s);if !valid_entry(&sig){return Err("level inventory not calibrated".into());}
+        let mut m=self.entries.iter().filter(|e|matches(e,&sig));
+        if let Some(e)=m.next(){if m.next().is_some(){return Err("ambiguous cached level identity".into());}return Ok(e.config_key.clone().unwrap_or_else(||visual_key(e)));}
+        Ok(visual_key(&sig))
+    }
     pub fn load(path:&Path)->io::Result<Self>{
         match fs::metadata(path){
             Ok(m) if m.len()>32*1024*1024=>return Err(io::Error::new(io::ErrorKind::InvalidData,"patrol cache too large")),
@@ -115,8 +136,9 @@ impl Cache{
     /// cache with a calibration containing no learned routes.
     pub fn remember(&mut self,level:&Level,w:i32,h:i32,s:f32)->bool{
         if !level.locked{return false;}
-        let entry=signature(level,w,h,s);
-        if !valid_entry(&entry)||entry.drones.iter().all(|d|d.patterns.is_empty()&&d.attempt.is_empty()&&d.coverage.edges.is_empty()){return false;}
+        let mut entry=signature(level,w,h,s);
+        if !valid_entry(&entry)||(!level.seed_verified&&entry.drones.iter().all(|d|d.patterns.is_empty()&&d.attempt.is_empty()&&d.coverage.edges.is_empty())){return false;}
+        entry.config_key=Some(visual_key(&entry));
         let indices:Vec<_>=self.entries.iter().enumerate().filter(|(_,e)|matches(e,&entry)).map(|(i,_)|i).collect();
         if indices.len()>1{return false;}
         if let Some(&i)=indices.first(){
@@ -124,6 +146,7 @@ impl Cache{
             // Restore is expected before learning; protect saved routes if
             // any individual unit has not yet been recovered.
             let mut merged=entry;
+            merged.config_key=Some(old.config_key.clone().unwrap_or_else(||visual_key(old)));
             for d in &mut merged.drones{
                 if let Some(previous)=old.drones.iter().find(|p|p.id==d.id){
                     if d.patterns.is_empty(){d.patterns=previous.patterns.clone();}
@@ -192,6 +215,13 @@ impl Cache{
         assert!(b.drones[1].visible);
         assert_eq!(b.drones[1].position,Point::new(35.,80.));
         assert_eq!(b.drones[1].patrol.patterns.len(),1);
+    }
+    #[test]fn configuration_key_survives_tolerated_jitter(){
+        let mut a=level();let mut c=Cache::default();
+        let key=c.configuration_key(&a,1920,704,1.).unwrap();assert!(c.remember(&a,1920,704,1.));
+        a.statics[0].position.x+=2.;
+        assert_eq!(c.configuration_key(&a,1920,704,1.).unwrap(),key);
+        c.remember(&a,1920,704,1.);assert_eq!(c.configuration_key(&a,1920,704,1.).unwrap(),key);
     }
     #[test]fn json_roundtrip(){
         let mut c=Cache::default();c.remember(&level(),1920,704,1.);

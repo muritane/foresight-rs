@@ -23,3 +23,6 @@
 /foresight-keys.json
 
 /foresight-physics.json
+
+/config/profiles/*.json
+/config/levels/

@@ -38,3 +38,5 @@ pub mod sprite;
 pub mod route;
 
 pub mod bootstrap;
+
+pub mod keybindings;

@@ -143,6 +143,7 @@ impl Dib{
         self.copy_pixels(out);
         looks_like_n(out)
     }
+    fn take_jump(&self)->Option<f64>{self.state.lock().ok()?.pressed[Action::GameJump as usize].take()}
     fn clear(&self){
         unsafe{let r=RECT{left:0,top:0,right:self.w,bottom:self.h};
             FillRect(self.dc,&r,GetStockObject(BLACK_BRUSH as i32) as _);}
@@ -263,7 +264,7 @@ fn label_units(dc:HDC,units:&[(usize,Point,String,u32)],scale:f32){
         }
     }
 }
-fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>){
+fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>,keys:&Bindings){
     let left=24.;let right=(w-24).max(25) as f32;let y=(h-24).max(0) as f32;
     // Dedicated overlay band: game remains visible behind color-key areas.
     let low=session.map_or(-foresight_rs::timeline::PAST,|s|s.earliest());
@@ -278,9 +279,9 @@ fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Sessi
     label(dc,(x(0.) as i32-22).max(0),y as i32-23,if session.is_some_and(|s|s.restart){"START"}else{"NOW"},WHITE);
     label(dc,(right as i32-70).max(0),y as i32-23,"+5s model",ORANGE);
     if session.is_none(){
-        label(dc,24,h-70,"T inspect timeline | G patrol graph | O areas | P probe",WHITE);
+        label(dc,24,h-70,&format!("{} timeline | {} graph | {} areas | {} probe",keys.name(Action::Timeline),keys.name(Action::PatrolGraph),keys.name(Action::OpportunityGrid),keys.name(Action::Probe)),WHITE);
     }else{
-        label(dc,24,h-70,&format!("INSPECT {:+.1}s | hold Ctrl over bar or [ / ] | Home = anchor | T live",offset),WHITE);
+        label(dc,24,h-70,&format!("INSPECT {:+.1}s | hold {} over bar or {} / {} | {} anchor | {} live",offset,keys.name(Action::TimelineScrub),keys.name(Action::TimelineBack),keys.name(Action::TimelineForward),keys.name(Action::TimelineHome),keys.name(Action::Timeline)),WHITE);
     }
 }
 fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresight_rs::terrain::Terrain>,probe:Option<Point>,scale:f32,w:i32,h:i32){
@@ -296,7 +297,7 @@ fn draw_opportunities(dc:HDC,s:&foresight_rs::timeline::Session,t:Option<&foresi
             if matches!(status,Status::Clear|Status::Tentative){ring(dc,p,2.,color(status),1);}
         }
     }
-    label(dc,12,69,"O areas: green = model-clear / amber = provisional / no dot = blocked or unknown",WHITE);
+    label(dc,12,69,"Areas: green = model-clear / amber = provisional / no dot = blocked or unknown",WHITE);
     if let Some(p)=probe{
         let status=opportunity::at(frame,t,p,scale);
         ring(dc,p,10.,color(status),2);
@@ -349,68 +350,82 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
     if predicted{label(dc,12,50,if session.restart{"R = prior attempt | purple ? = simulation | unknown if no opening recorded"}else if frame.phase!=Phase::Running&&confirmed+provisional==0{"No moving-world forecast at anchor."}else{"Orange = periodic forecast | purple ? = bounded route estimate | no player forecast"},WHITE);}
 }
 
-// Observe only the configured jump key, only while the attached game is
-// foreground and a restart dialog is visible. No input is swallowed or sent.
-struct JumpMonitor{
-    target:std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    armed:std::sync::Arc<std::sync::atomic::AtomicBool>,
+// Fast, non-consuming input sampling, independent of capture/rendering.
+// Only Attach and Exit are global; all other bindings require target focus.
+use foresight_rs::keybindings::{Action,Bindings,N,CTRL,SHIFT,ALT};
+struct InputState{
+    bindings:Bindings,target:usize,armed:bool,generation:u64,
+    pressed:[Option<f64>;N],held:[bool;N],
+}
+struct InputMonitor{
+    state:std::sync::Arc<std::sync::Mutex<InputState>>,
     stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
-    event:std::sync::Arc<std::sync::Mutex<Option<f64>>>,
     worker:Option<thread::JoinHandle<()>>,
 }
-impl JumpMonitor{
-    fn new(key:i32,clock:Instant)->Self{
-        use std::sync::{Arc,Mutex,atomic::{AtomicUsize,AtomicBool,Ordering}};
-        let target=Arc::new(AtomicUsize::new(0));let armed=Arc::new(AtomicBool::new(false));
-        let stop=Arc::new(AtomicBool::new(false));let event=Arc::new(Mutex::new(None));
-        let (t,a,s,e)=(target.clone(),armed.clone(),stop.clone(),event.clone());
+impl InputMonitor{
+    fn new(bindings:Bindings,clock:Instant)->Self{
+        use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
+        let state=Arc::new(Mutex::new(InputState{bindings,target:0,armed:false,generation:0,pressed:[None;N],held:[false;N]}));
+        let stop=Arc::new(AtomicBool::new(false));
+        let (shared,stopping)=(state.clone(),stop.clone());
         let worker=thread::spawn(move||{
-            let mut active=false;let mut previous=false;
-            while !s.load(Ordering::Relaxed){
-                let hwnd=t.load(Ordering::Relaxed);
-                let listening=hwnd!=0&&a.load(Ordering::Relaxed)&&unsafe{GetForegroundWindow()} as usize==hwnd;
-                if listening{
-                    let down=unsafe{GetAsyncKeyState(key)}<0;
-                    if active&&down&&!previous{
-                        if let Ok(mut value)=e.lock(){*value=Some(clock.elapsed().as_secs_f64());}
+            let mut active=[false;N];let mut prev=[false;N];let mut generation=u64::MAX;
+            while !stopping.load(Ordering::Relaxed){
+                if let Ok(mut s)=shared.lock(){
+                    if s.generation!=generation{generation=s.generation;active.fill(false);prev.fill(false);}
+                    let focused=s.target!=0&&unsafe{GetForegroundWindow()} as usize==s.target;
+                    let down=|k:i32|unsafe{GetAsyncKeyState(k)}<0;
+                    let mods=(if down(VK_CONTROL){CTRL}else{0})|(if down(VK_SHIFT){SHIFT}else{0})|(if down(VK_MENU){ALT}else{0});
+                    for a in Action::ALL{
+                        let i=a as usize;
+                        let eligible=matches!(a,Action::Attach|Action::Exit)||(focused&&(a!=Action::GameJump||s.armed));
+                        let chord=s.bindings.chord(a);
+                        let held=eligible&&chord.is_some_and(|c|c.down(mods,down));
+                        if eligible&&active[i]&&held&&!prev[i]{s.pressed[i]=Some(clock.elapsed().as_secs_f64());}
+                        // A jump may have occurred just before the dialog
+                        // disappeared; preserve it until the main loop reads.
+                        if !eligible&&a!=Action::GameJump{s.pressed[i]=None;}
+                        s.held[i]=held;prev[i]=held;active[i]=eligible;
                     }
-                    previous=down;
                 }
-                active=listening;
                 thread::sleep(Duration::from_millis(5));
             }
         });
-        Self{target,armed,stop,event,worker:Some(worker)}
+        Self{state,stop,worker:Some(worker)}
     }
     fn configure(&self,hwnd:HWND,armed:bool){
-        use std::sync::atomic::Ordering;
-        self.target.store(hwnd as usize,Ordering::Relaxed);
-        self.armed.store(armed,Ordering::Relaxed);
+        if let Ok(mut s)=self.state.lock(){
+            if s.target!=hwnd as usize{s.pressed.fill(None);s.held.fill(false);s.generation+=1;}
+            s.target=hwnd as usize;s.armed=armed;
+        }
     }
-    fn take(&self)->Option<f64>{self.event.lock().ok()?.take()}
-    fn clear(&self){self.configure(null_mut(),false);let _=self.take();}
+    fn replace(&self,bindings:Bindings){
+        if let Ok(mut s)=self.state.lock(){s.bindings=bindings;s.pressed.fill(None);s.held.fill(false);s.generation+=1;}
+    }
+    fn take(&self)->([Option<f64>;N],[bool;N]){
+        if let Ok(mut s)=self.state.lock(){let p=s.pressed;s.pressed.fill(None);(p,s.held)}else{([None;N],[false;N])}
+    }
+    fn clear(&self){
+        if let Ok(mut s)=self.state.lock(){s.target=0;s.armed=false;s.pressed.fill(None);s.held.fill(false);s.generation+=1;}
+    }
 }
-impl Drop for JumpMonitor{
+impl Drop for InputMonitor{
     fn drop(&mut self){
         self.stop.store(true,std::sync::atomic::Ordering::Relaxed);
         if let Some(w)=self.worker.take(){let _=w.join();}
     }
 }
-fn jump_key()->(i32,String){
-    let name=std::env::var("FORESIGHT_JUMP_KEY").unwrap_or_else(|_|"SHIFT".into()).to_ascii_uppercase();
-    let key=match name.as_str(){"SHIFT"=>VK_SHIFT,"SPACE"=>VK_SPACE,"CTRL"=>VK_CONTROL,
-        _ if name.len()==1&&name.as_bytes()[0].is_ascii_alphanumeric()=>name.as_bytes()[0] as i32,
-        _=>VK_SHIFT};
-    (key,if key==VK_SHIFT{"SHIFT".into()}else{name})
-}
 
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.14 | focus Flash Player, wait at restart dialog, then press JUMP.");
-    println!("T timeline | O opportunity grid | P location probe | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
-    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME,0x4F,0x50];
-    let mut old_keys=[false;20];
+    println!("Foresight N v0.15 | focus Flash Player, wait at restart dialog, then press JUMP.");
+    let binding_path=std::path::Path::new("foresight-keys.json");
+    let mut binding_raw=Bindings::read_or_create(binding_path).map_err(|e|format!("{}: {e}",binding_path.display()))?;
+    let mut bindings=Bindings::parse(&binding_raw).map_err(|e|format!("{}: {e}",binding_path.display()))?;
+    println!("Keys: {} (edit and save to reload)\n{}",binding_path.display(),bindings.describe());
+    let mut binding_check=Instant::now();
+    let mut binding_error=None::<String>;
     let mut target:HWND=null_mut();
     let mut active=false;let mut enabled=true;let mut guide=false;
     let mut terrain_display=true;
@@ -445,9 +460,7 @@ pub fn run()->Result<(),String>{
     let mut cache_dirty=false;
     let spec=ninja::NinjaSpec::default();
     let clock=Instant::now();
-    let (jump_vk,jump_name)=jump_key();
-    let jump=JumpMonitor::new(jump_vk,clock);
-    println!("Configured jump: {} (FORESIGHT_JUMP_KEY overrides)",jump_name);
+    let input=InputMonitor::new(bindings.clone(),clock);
     loop{
         let begin=Instant::now();
         unsafe{
@@ -457,48 +470,63 @@ pub fn run()->Result<(),String>{
                 TranslateMessage(&msg);DispatchMessageW(&msg);
             }
         }
-        let current=keys.map(|k|unsafe{GetAsyncKeyState(k)<0});
-        let pressed=std::array::from_fn::<bool,20,_>(|i|current[i]&&!old_keys[i]);
-        old_keys=current;
+        if binding_check.elapsed()>=Duration::from_millis(750){
+            binding_check=Instant::now();
+            match std::fs::read_to_string(binding_path){
+                Ok(raw) if raw!=binding_raw=>{
+                    binding_raw=raw;
+                    match Bindings::parse(&binding_raw){
+                        Ok(next)=>{bindings=next;input.replace(bindings.clone());binding_error=None;println!("Reloaded keys:\n{}",bindings.describe());}
+                        Err(e)=>{eprintln!("Key config rejected: {e}; keeping previous bindings.");binding_error=Some(e);}
+                    }
+                }
+                Ok(_)=>{},
+                Err(e)=>{let msg=e.to_string();if binding_error.as_ref()!=Some(&msg){eprintln!("Key config unavailable: {msg}; keeping previous bindings.");binding_error=Some(msg);}}
+            }
+        }
+        let (events,held)=input.take();
+        let pressed=|a:Action|events[a as usize].is_some();
         let foreground=unsafe{GetForegroundWindow()};
-        if pressed[9]{if cache_dirty&&cache_writable{if let Err(e)=cache.save(cache_path){eprintln!("Cache save failed: {e}");}}return Ok(());}
+        if pressed(Action::Exit){if cache_dirty&&cache_writable{if let Err(e)=cache.save(cache_path){eprintln!("Cache save failed: {e}");}}return Ok(());}
         if !target.is_null()&&unsafe{IsWindow(target)}==0{target=null_mut();}
         if !foreground.is_null()&&foreground!=overlay.0
-            &&(pressed[7]||(target.is_null()&&matches_game(foreground))){
+            &&(pressed(Action::Attach)||(target.is_null()&&matches_game(foreground))){
             if target!=foreground{
-                target=foreground;previous_rect=None;level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();jump.clear();selected=None;desktop_capture=false;
+                target=foreground;previous_rect=None;level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();input.clear();selected=None;desktop_capture=false;
                 println!("Attached: {}",title(target));
             }
         }
         if target.is_null()||target!=foreground||unsafe{IsIconic(target)}!=0{
-            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();jump.clear();}
+            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();input.clear();}
             thread::sleep(Duration::from_millis(40));continue;
         }
-        if pressed[6]{enabled=!enabled;}
-        if pressed[10]{guide=!guide;}
-        if pressed[11]{patrol_display=(patrol_display+1)%3;}
-        if pressed[12]{terrain_display=!terrain_display;}
-        if pressed[14]{graph_display=!graph_display;}
-        if pressed[18]{opportunity_display=!opportunity_display;}
-        if pressed[1]{desktop_capture=!desktop_capture;level.suspend();bootstrap.interrupt();jump.clear();}
-        if pressed[2]||pressed[3]||pressed[8]{
-            if pressed[2]{scale_adjust=(scale_adjust/1.15).max(0.25);}
-            if pressed[3]{scale_adjust=(scale_adjust*1.15).min(4.);}
-            level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();jump.clear();selected=None;
+        if !active{input.configure(target,false);}
+        if pressed(Action::ToggleOverlay){enabled=!enabled;}
+        if pressed(Action::Guide){guide=!guide;}
+        if pressed(Action::PatrolDisplay){patrol_display=(patrol_display+1)%3;}
+        if pressed(Action::Terrain){terrain_display=!terrain_display;}
+        if pressed(Action::PatrolGraph){graph_display=!graph_display;}
+        if pressed(Action::OpportunityGrid){opportunity_display=!opportunity_display;}
+        if pressed(Action::CaptureMode){desktop_capture=!desktop_capture;level.suspend();bootstrap.interrupt();input.clear();}
+        if pressed(Action::ScaleDown)||pressed(Action::ScaleUp)||pressed(Action::Recalibrate){
+            if pressed(Action::ScaleDown){scale_adjust=(scale_adjust/1.15).max(0.25);}
+            if pressed(Action::ScaleUp){scale_adjust=(scale_adjust*1.15).min(4.);}
+            level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();input.clear();selected=None;
         }
         if !enabled{
-            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();jump.clear();}
+            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();input.clear();}
+            input.configure(target,false);
             thread::sleep(Duration::from_millis(40));continue;
         }
         let Some(rect)=client_rect(target) else{
-            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();jump.clear();}
+            if active{overlay.hide();active=false;level.suspend();bootstrap.interrupt();input.clear();}
             thread::sleep(Duration::from_millis(40));continue;
         };
         let(x,y,w,h)=rect;
         if previous_rect!=Some(rect){
             if previous_rect.map(|r|(r.2,r.3))!=Some((w,h)){
                 buffers=Some((Dib::new(w,h)?,Dib::new(w,h)?));
-                level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();jump.clear();selected=None;
+                level.reset();bootstrap=foresight_rs::bootstrap::Bootstrap::default();input.clear();selected=None;
             }
             previous_rect=Some(rect);overlay.hide();active=false;
         }
@@ -509,7 +537,7 @@ pub fn run()->Result<(),String>{
             // The desktop path must never capture our own visible overlay.
             // DwmFlush waits for composition of the hidden window.
             if !desktop_capture{
-                println!("PrintWindow unavailable/blank: using hidden-overlay desktop capture (may flicker). F4 retries.");
+                println!("PrintWindow unavailable/blank: using hidden-overlay desktop capture (may flicker). {} retries.",bindings.name(Action::CaptureMode));
                 desktop_capture=true;
             }
             overlay.hide();active=false;
@@ -517,10 +545,10 @@ pub fn run()->Result<(),String>{
             ok=capture.capture(x,y,&mut rgb);
         }
         if !ok||!looks_like_n(&rgb){
-            overlay.hide();active=false;level.suspend();bootstrap.interrupt();jump.clear();
+            overlay.hide();active=false;level.suspend();bootstrap.interrupt();input.clear();
             thread::sleep(Duration::from_millis(100));continue;
         }
-        if pressed[0]{
+        if pressed(Action::SaveFrame){
             match save_frame(w,h,&rgb){Ok(())=>println!("Saved foresight-clean-frame.ppm"),Err(e)=>eprintln!("Save failed: {e}")}
         }
         let scale=(w as f32/1920.).min(h as f32/704.).max(0.15)*scale_adjust;
@@ -528,7 +556,7 @@ pub fn run()->Result<(),String>{
         let now=captured_at;
         // A seed selects a real nearby black-player candidate if available;
         // it does not establish a permanent mouse-coordinate origin.
-        if pressed[4]{
+        if pressed(Action::SeedNinja){
             if let Some(p)=cursor(x,y,w,h){
                 if let Some(candidate)=scene.ninja_candidates.iter().copied()
                     .filter(|c|c.distance(p)<45.*scale)
@@ -538,9 +566,9 @@ pub fn run()->Result<(),String>{
             }
         }
         let previous_phase=level.phase;
-        let key_event=jump.take();
+        let key_event=input.take_jump().or(events[Action::GameJump as usize]);
         let event=bootstrap.update(&mut level,&scene,now,scale,key_event);
-        jump.configure(target,scene.dialog.is_some());
+        input.configure(target,scene.dialog.is_some());
         if matches!(event,foresight_rs::bootstrap::Event::Seeded|foresight_rs::bootstrap::Event::Resynced){
             session=None;session_graph=None;session_terrain=None;probe=None;
             println!("Restart {} confirmed; {} seeded drone IDs.",level.restart_count,level.drones.len());
@@ -574,19 +602,19 @@ pub fn run()->Result<(),String>{
             graph=foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.));
             graph_update=now;
         }
-        if pressed[13]&&bootstrap.ready(){
+        if (pressed(Action::Timeline)||pressed(Action::LiveTimeline))&&bootstrap.ready(){
             if session.is_some(){session=None;session_graph=None;session_terrain=None;probe=None;}
             else{
-                session=if unsafe{GetAsyncKeyState(VK_SHIFT)}<0{history.freeze_live(&level,now,terrain.as_ref(),scale)}else{history.freeze_scaled(&level,now,terrain.as_ref(),scale)};
+                session=if pressed(Action::LiveTimeline){history.freeze_live(&level,now,terrain.as_ref(),scale)}else{history.freeze_scaled(&level,now,terrain.as_ref(),scale)};
                 if session.is_some(){session_terrain=terrain.clone();probe=None;session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
             }
         }
         if let Some(s)=&mut session{
-            if pressed[19]{probe=cursor(x,y,w,h);}
-            if pressed[15]{s.set_offset(s.offset-0.1);}
-            if pressed[16]{s.set_offset(s.offset+0.1);}
-            if pressed[17]{s.set_offset(0.);}
-            if unsafe{GetAsyncKeyState(VK_CONTROL)}<0{
+            if pressed(Action::Probe){probe=cursor(x,y,w,h);}
+            if pressed(Action::TimelineBack){s.set_offset(s.offset-0.1);}
+            if pressed(Action::TimelineForward){s.set_offset(s.offset+0.1);}
+            if pressed(Action::TimelineHome){s.set_offset(0.);}
+            if held[Action::TimelineScrub as usize]{
                 if let Some(p)=cursor(x,y,w,h){
                     if p.y>=(h-55) as f32{
                         let frac=((p.x-24.)/((w-48).max(1) as f32)).clamp(0.,1.);
@@ -595,7 +623,7 @@ pub fn run()->Result<(),String>{
                 }
             }
         }
-        if pressed[5]{
+        if pressed(Action::SelectTarget){
             if let Some(p)=cursor(x,y,w,h){
                 selected=level.statics.iter().filter(|o|!o.collected&&o.kind!=Kind::Mine)
                     .filter(|o|o.position.distance(p)<55.*scale)
@@ -607,10 +635,11 @@ pub fn run()->Result<(),String>{
         if terrain_display{if let Some(t)=&terrain{
             for (a,b,floor) in t.boundaries(){line(dc,a,b,if floor{0x0052d860}else{0x00d88cdb},1);}
         }}
+        if let Some(e)=&binding_error{label(dc,12,126,&format!("Keys error: {e} (previous bindings active)"),RED);}
         if !bootstrap.ready(){
             session=None;session_graph=None;session_terrain=None;probe=None;
             label(dc,12,12,bootstrap.status(),WHITE);
-            label(dc,12,31,&format!("Jump key: {} | F11 recalibrate | detected drones {}",jump_name,scene.drones.len()),WHITE);
+            label(dc,12,31,&format!("Jump key: {} | {} recalibrate | detected drones {}",bindings.name(Action::GameJump),bindings.name(Action::Recalibrate),scene.drones.len()),WHITE);
             label(dc,12,50,"Wait for READY at the death/restart prompt, then press jump normally.",WHITE);
             if !active{unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}active=true;}
             canvas.present(overlay.0);
@@ -622,8 +651,8 @@ pub fn run()->Result<(),String>{
             draw_reconstruction(dc,s,scale,&spec);
             let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
             let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
-            label(dc,12,88,&format!("LIVE tracker: {} | {} samples | {} learned | T refresh inspection",if level.world_moving{"MOVING"}else{"STILL / uncertain"},samples,learned),WHITE);
-            timeline_bar(dc,w,h,Some(s));
+            label(dc,12,88,&format!("LIVE tracker: {} | {} samples | {} learned | {} refresh inspection",if level.world_moving{"MOVING"}else{"STILL / uncertain"},samples,learned,bindings.name(Action::Timeline)),WHITE);
+            timeline_bar(dc,w,h,Some(s),&bindings);
             if !active{
                 unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
                 active=true;
@@ -746,16 +775,16 @@ pub fn run()->Result<(),String>{
         label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} fixed / {} blobs / {} matched / {} coasting / {} unknown / learned {} / mines {}",
             level.epoch,level.phase.name(),remaining,total,level.drones.len(),level.raw_drone_count,matched,level.drones.iter().filter(|d|d.occluded).count(),level.drones.iter().filter(|d|!d.visible&&!d.occluded).count(),learned,level.count(Kind::Mine)),WHITE);
         label(dc,12,31,"Cyan = fitted octagon | white = its measured dot | gray = hidden track | no forced reversal",WHITE);
-        label(dc,12,50,"T restart preview | Shift+T live timeline | G graph | F11 recalibrate",WHITE);
-        if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
+        label(dc,12,50,&format!("{} restart preview | {} live timeline | {} graph | {} recalibrate",bindings.name(Action::Timeline),bindings.name(Action::LiveTimeline),bindings.name(Action::PatrolGraph),bindings.name(Action::Recalibrate)),WHITE);
+        if !level.locked{label(dc,12,69,&format!("Waiting for consistent frames. Use {} at a fresh level.",bindings.name(Action::Recalibrate)),WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         let directed=level.drones.iter().filter(|d|d.visible&&d.heading.is_some()).count();
         let fitted=scene.drone_sprites.len();
         let edges:usize=level.drones.iter().map(|d|d.patrol.coverage.edges.len()).sum();
         let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
         label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | outline fits {} | {} route edges | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,fitted,edges,samples),WHITE);
-        label(dc,12,107,&format!("{} | attempt {} | t={:.2}s | jump {}",bootstrap.status(),level.restart_count,level.attempt_elapsed(now).unwrap_or(0.),jump_name),WHITE);
-        timeline_bar(dc,w,h,None);
+        label(dc,12,107,&format!("{} | attempt {} | t={:.2}s | jump {}",bootstrap.status(),level.restart_count,level.attempt_elapsed(now).unwrap_or(0.),bindings.name(Action::GameJump)),WHITE);
+        timeline_bar(dc,w,h,None,&bindings);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
             active=true;

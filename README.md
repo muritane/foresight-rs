@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.7.0 — time inspection and shared patrol graph
+
+Press **T** to freeze an inspection anchor from the currently calibrated model. The live game and tracker continue; this does not pause or rewind Flash. The lower timeline shows up to 30 seconds of in-memory recorded model states and five seconds of frozen forecasts. Hold Ctrl and move the cursor along the bottom bar (no click required), or use [ and ] to step by 0.1 seconds. Home returns to the anchor; T exits inspection. Past observations are snapshots, not recorded video; gaps are explicitly unknown. Future positions are generated only from currently visible, phase-synchronized patrols and stop at detected solid cells. Future player movement, collection, exit activation and other interactions are not simulated. Gray marks estimated occlusion; cyan marks observed drone positions; orange marks model forecasts. Recalibration clears the timeline. No timeline data is stored on disk.
+
+Press **G** to toggle the shared patrol graph. The graph indexes confirmed timed patrols on a grid with 12 reference pixel spacing and directed edges, retaining each unit/pattern's ordered traversal and timing independently. Shared edges are purple; ordinary edges are green-blue with small direction ticks. Nodes are spatial indices, not a replacement for continuous positions. Repeated visits and reversals remain in the traversal. Overlapping graph paths do not let units switch paths. Inspection freezes the graph with its anchor. Existing F1 terrain and F2 trace controls are unchanged. The cache format is unchanged.
+
+Future player navigation should use a separate graph of reachable states (position, velocity, contact state, time), with simulated walk/wait/jump/fall/wall-jump edges. Validate each edge against actual collision geometry, moving drone predictions and uncertain hazards. The current patrol graph is not that player navigation graph; movement primitives and opportunity-window planning are not yet implemented.
+
 ## v0.6.0 — overlap-aware patrol learning and terrain
 
 The level retains the calibrated number of drone IDs. The HUD separates fixed inventory, raw detected blobs, confidently matched drones, temporarily coasting drones and unknown drones. A pair of overlapping sprites can produce one blob: when two predicted centers are close and only one nearby component is detected, that component is not fed into either history. Short gaps (up to 1.25 s) keep the last association velocity and history. Gray circles show provisional positions, not observed objects. Hungarian matching uses predicted positions and a soft velocity dot-product penalty against premature reversal. Actual reversals remain possible; no drone-drone collision constraint is imposed. Longer gaps suspend phase/history but retain IDs and confirmed routes.

@@ -211,13 +211,79 @@ fn draw_box(dc:HDC,p:Point,w:f32,h:f32,color:u32){
     let c=Point::new(p.x+w/2.,p.y+h/2.);let d=Point::new(p.x-w/2.,p.y+h/2.);
     for (a,b) in [(a,b),(b,c),(c,d),(d,a)]{line(dc,a,b,color,2);}
 }
+fn draw_patrol_graph(dc:HDC,graph:&foresight_rs::spatial_graph::PatrolGraph){
+    for edge in graph.edges.values(){
+        if edge.from==edge.to{continue;}
+        let a=graph.grid.position(edge.from);let b=graph.grid.position(edge.to);
+        let color=if edge.owners.len()>1{0x00ff88ff}else{0x009bca55};
+        line(dc,a,b,color,1);
+        // Direction ticks are staggered so reciprocal edges remain legible.
+        let dx=b.x-a.x;let dy=b.y-a.y;let len=dx.hypot(dy);
+        if len>=8.{
+            let p=Point::new(a.x+dx*0.65,a.y+dy*0.65);
+            let q=Point::new(p.x-dx/len*3.+dy/len*2.,p.y-dy/len*3.-dx/len*2.);
+            line(dc,q,p,color,1);
+        }
+    }
+    for &node in &graph.nodes{ring(dc,graph.grid.position(node),2.5,0x009bca55,1);}
+}
+fn timeline_bar(dc:HDC,w:i32,h:i32,session:Option<&foresight_rs::timeline::Session>){
+    let left=24.;let right=(w-24).max(25) as f32;let y=(h-24).max(0) as f32;
+    // Dedicated overlay band: game remains visible behind color-key areas.
+    let low=session.map_or(-foresight_rs::timeline::PAST,|s|s.earliest());
+    let high=foresight_rs::timeline::FUTURE;
+    let x=|t:f64|left+(right-left)*((t-low)/(high-low)) as f32;
+    line(dc,Point::new(left,y),Point::new(x(0.),y),CYAN,4);
+    line(dc,Point::new(x(0.),y),Point::new(right,y),ORANGE,4);
+    ring(dc,Point::new(x(0.),y),5.,WHITE,2);
+    let offset=session.map_or(0.,|s|s.offset);
+    ring(dc,Point::new(x(offset),y),8.,WHITE,3);
+    label(dc,left as i32,y as i32-23,&format!("{:+.1}s history",low),CYAN);
+    label(dc,(x(0.) as i32-22).max(0),y as i32-23,"NOW",WHITE);
+    label(dc,(right as i32-70).max(0),y as i32-23,"+5s model",ORANGE);
+    if session.is_none(){
+        label(dc,24,h-70,"T inspect timeline | G patrol graph",WHITE);
+    }else{
+        label(dc,24,h-70,&format!("INSPECT {:+.1}s | hold Ctrl over bar or [ / ] | Home = anchor | T live",offset),WHITE);
+    }
+}
+fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32,spec:&ninja::NinjaSpec){
+    use foresight_rs::timeline::Evidence;
+    let Some(frame)=session.frame()else{
+        label(dc,12,12,"HISTORY GAP: no recorded state at selected time",WHITE);return;
+    };
+    let predicted=session.offset>0.;
+    let heading=if predicted{"MODEL FORECAST - not actual gameplay"}else{"RECORDED MODEL STATE - live game behind overlay"};
+    label(dc,12,12,&format!("{} | {:+.1}s | {}",heading,frame.time-session.anchor,frame.phase.name()),WHITE);
+    let mut unknown=0;
+    for u in &frame.units{
+        if let Some(p)=u.position{
+            let color=match u.evidence{Evidence::Observed=>CYAN,Evidence::Coasting=>0x00a0a0a0,Evidence::Forecast=>ORANGE,Evidence::Unknown=>0x00a0a0a0};
+            ring(dc,p,(spec.drone_body*scale).max(4.),color,2);
+            ring(dc,p,(spec.drone_clearance*scale).max(7.),color,1);
+            label(dc,p.x as i32+8,p.y as i32-25,&format!("D{}",u.id),color);
+        }else{unknown+=1;}
+    }
+    for o in frame.objects.iter().filter(|o|!o.collected){
+        match o.kind{
+            Kind::Gold=>ring(dc,o.position,(spec.gold_marker*scale).max(3.),GOLD,1),
+            Kind::Mine=>ring(dc,o.position,(spec.mine_clearance*scale).max(7.),RED,2),
+            Kind::Door=>draw_box(dc,o.position,48.*scale,48.*scale,BLUE),
+            Kind::Switch=>draw_box(dc,o.position,26.*scale,18.*scale,BLUE),
+        }
+    }
+    if let Some(p)=frame.ninja{ring(dc,p,16.*scale,WHITE,2);}
+    label(dc,12,31,&format!("{} of {} drones located | {} unknown | {}",frame.units.len()-unknown,frame.units.len(),unknown,
+        if predicted{"player and future collection not simulated"}else{"stored observations and explicitly estimated occlusions"}),WHITE);
+}
+
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.6 | focus Flash Player, then wait for calibration.");
-    println!("F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
-    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1];
-    let mut old_keys=[false;13];
+    println!("Foresight N v0.7 | focus Flash Player, then wait for calibration.");
+    println!("T timeline | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
+    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME];
+    let mut old_keys=[false;18];
     let mut target:HWND=null_mut();
     let mut active=false;let mut enabled=true;let mut guide=false;
     let mut terrain_display=true;
@@ -232,6 +298,12 @@ pub fn run()->Result<(),String>{
     let mut buffers:Option<(Dib,Dib)>=None;
     let mut rgb=Vec::new();
     let mut level=Level::default();
+    let mut history=foresight_rs::timeline::History::default();
+    let mut session:Option<foresight_rs::timeline::Session>=None;
+    let mut session_graph:Option<foresight_rs::spatial_graph::PatrolGraph>=None;
+    let mut graph_display=false;
+    let mut graph=foresight_rs::spatial_graph::PatrolGraph::new(12.);
+    let mut graph_update=f64::NEG_INFINITY;
     let cache_path=std::path::Path::new("foresight-patrols-v2.json");
     let (mut cache,cache_writable)=match foresight_rs::patrol_store::Cache::load(cache_path){
         Ok(c)=>(c,true),Err(e)=>{eprintln!("Patrol cache unavailable: {e}; disk writes disabled.");(foresight_rs::patrol_store::Cache::default(),false)}
@@ -252,7 +324,7 @@ pub fn run()->Result<(),String>{
             }
         }
         let current=keys.map(|k|unsafe{GetAsyncKeyState(k)<0});
-        let pressed=std::array::from_fn::<bool,13,_>(|i|current[i]&&!old_keys[i]);
+        let pressed=std::array::from_fn::<bool,18,_>(|i|current[i]&&!old_keys[i]);
         old_keys=current;
         let foreground=unsafe{GetForegroundWindow()};
         if pressed[9]{if cache_dirty&&cache_writable{if let Err(e)=cache.save(cache_path){eprintln!("Cache save failed: {e}");}}return Ok(());}
@@ -272,6 +344,7 @@ pub fn run()->Result<(),String>{
         if pressed[10]{guide=!guide;}
         if pressed[11]{patrol_display=(patrol_display+1)%3;}
         if pressed[12]{terrain_display=!terrain_display;}
+        if pressed[14]{graph_display=!graph_display;}
         if pressed[1]{desktop_capture=!desktop_capture;level.suspend();}
         if pressed[2]||pressed[3]||pressed[8]{
             if pressed[2]{scale_adjust=(scale_adjust/1.15).max(0.25);}
@@ -349,6 +422,34 @@ pub fn run()->Result<(),String>{
                 match cache.save(cache_path){Ok(())=>cache_dirty=false,Err(e)=>eprintln!("Cache save failed: {e}")}
             }
         }
+        if history.reset_if_changed(level.epoch){
+            session=None;session_graph=None;graph_update=f64::NEG_INFINITY;
+        }
+        history.record(&level,now);
+        if now-graph_update>=0.5{
+            graph=foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.));
+            graph_update=now;
+        }
+        if pressed[13]{
+            if session.is_some(){session=None;session_graph=None;}
+            else{
+                session=history.freeze(&level,now,terrain.as_ref());
+                if session.is_some(){session_graph=Some(foresight_rs::spatial_graph::PatrolGraph::from_level(&level,(12.*scale).max(3.)));}
+            }
+        }
+        if let Some(s)=&mut session{
+            if pressed[15]{s.set_offset(s.offset-0.1);}
+            if pressed[16]{s.set_offset(s.offset+0.1);}
+            if pressed[17]{s.set_offset(0.);}
+            if unsafe{GetAsyncKeyState(VK_CONTROL)}<0{
+                if let Some(p)=cursor(x,y,w,h){
+                    if p.y>=(h-55) as f32{
+                        let frac=((p.x-24.)/((w-48).max(1) as f32)).clamp(0.,1.);
+                        s.set_offset(s.earliest()+(foresight_rs::timeline::FUTURE-s.earliest())*frac as f64);
+                    }
+                }
+            }
+        }
         if pressed[5]{
             if let Some(p)=cursor(x,y,w,h){
                 selected=level.statics.iter().filter(|o|!o.collected&&o.kind!=Kind::Mine)
@@ -361,6 +462,19 @@ pub fn run()->Result<(),String>{
         if terrain_display{if let Some(t)=&terrain{
             for (a,b,floor) in t.boundaries(){line(dc,a,b,if floor{0x0052d860}else{0x00d88cdb},1);}
         }}
+        if let Some(s)=&session{
+            if graph_display{if let Some(g)=&session_graph{draw_patrol_graph(dc,g);}}
+            draw_reconstruction(dc,s,scale,&spec);
+            timeline_bar(dc,w,h,Some(s));
+            if !active{
+                unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
+                active=true;
+            }
+            canvas.present(overlay.0);
+            thread::sleep(Duration::from_millis(80).saturating_sub(begin.elapsed()));
+            continue;
+        }
+        if graph_display{draw_patrol_graph(dc,&graph);}
         for o in level.statics.iter().filter(|o|!o.collected){
             let p=o.position;
             match o.kind{
@@ -460,9 +574,10 @@ pub fn run()->Result<(),String>{
         label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} fixed / {} blobs / {} matched / {} coasting / {} unknown / learned {} / mines {}",
             level.epoch,level.phase.name(),remaining,total,level.drones.len(),level.raw_drone_count,matched,level.drones.iter().filter(|d|d.occluded).count(),level.drones.iter().filter(|d|!d.visible&&!d.occluded).count(),learned,level.count(Kind::Mine)),WHITE);
         label(dc,12,31,"F1 terrain: green floor / purple wall | F2 patrol traces | gray drone = estimated overlap",WHITE);
-        label(dc,12,50,"F11 recalibrate | F3 capture | F4 mode | F7 ninja | F8 target | X guide",WHITE);
+        label(dc,12,50,"T timeline | G patrol graph | F11 recalibrate | F3 capture | F4 mode | X guide",WHITE);
         if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
+        timeline_bar(dc,w,h,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
             active=true;

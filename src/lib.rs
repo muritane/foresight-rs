@@ -22,3 +22,6 @@ pub mod assignment;
 pub mod patrol_store;
 
 pub mod terrain;
+
+pub mod spatial_graph;
+pub mod timeline;

@@ -150,6 +150,18 @@ impl Cache{
         assert!(b.drones[0].patrol.patterns.is_empty());
         assert_eq!(b.drones[0].attempts.best.len(),20);
     }
+    #[test]fn persists_compact_coverage_without_period_or_attempt(){
+        let mut a=level();let d=&mut a.drones[0];
+        d.patrol.patterns.clear();
+        for i in 0..21{d.patrol.coverage.observe(Point::new(30.+i as f32*3.,80.),i as f64*0.1,1.);}
+        assert_eq!(d.patrol.coverage.edges.len(),1);
+        let mut c=Cache::default();assert!(c.remember(&a,1920,704,1.));
+        let c:Cache=serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        let mut b=level();b.drones[0].patrol.patterns.clear();
+        assert_eq!(c.restore(&mut b,1920,704,1.),1);
+        assert_eq!(b.drones[0].patrol.coverage.edges.len(),1);
+        assert!(b.drones[0].patrol.patterns.is_empty());
+    }
     #[test]fn json_roundtrip(){
         let mut c=Cache::default();c.remember(&level(),1920,704,1.);
         let bytes=serde_json::to_vec(&c).unwrap();

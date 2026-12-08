@@ -103,6 +103,7 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
         learner
     }).collect();
     let mut previous=vec![None;level.drones.len()];
+    let mut exhausted=vec![false;level.drones.len()];
     let mut frames=Vec::new();
     for k in 0..=(FUTURE/STEP).round() as usize{
         let t=k as f64*STEP;
@@ -111,7 +112,7 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
             let mut evidence=Evidence::Unknown;let mut position=None;
             if let Some(p)=d.attempts.position(t){
                 position=Some(p);evidence=Evidence::Replay;
-            }else if t>d.attempts.duration()&&!d.attempts.best.is_empty(){
+            }else if t>d.attempts.duration()&&!d.attempts.best.is_empty()&&!exhausted[i]{
                 let end=d.attempts.duration();
                 position=alignments[i].predict(end,t-end);
                 if position.is_some(){evidence=Evidence::Forecast;}
@@ -122,6 +123,9 @@ fn restart_session(level:&Level,now:f64,terrain:Option<&Terrain>,scale:f32)->Ses
                 if let Some(p)=position{if !p.finite()||terrain.is_some_and(|m|p.x<0.||p.y<0.||p.x>=m.width as f32||p.y>=m.height as f32||previous[i].is_some_and(|b|m.crosses_solid(b,p))){
                     position=None;evidence=Evidence::Unknown;
                 }}
+                // Do not reappear after an unknown/blocked forecast merely
+                // because a later independently evaluated point is in bounds.
+                if position.is_none(){exhausted[i]=true;}
             }
             previous[i]=position;
             units.push(UnitState{id:d.id,position,evidence});

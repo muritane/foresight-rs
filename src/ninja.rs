@@ -27,7 +27,7 @@ impl Default for NinjaSpec {
         gold_collection_radius:None,
     } }
 }
-#[derive(Debug,Default)]
+#[derive(Clone,Debug,Default)]
 pub struct Scene {
     pub drones:Vec<Detection>,pub gold:Vec<Detection>,pub mines:Vec<Detection>,
     /// Parallel to drones; None means the internal dot was ambiguous.

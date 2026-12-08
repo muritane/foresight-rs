@@ -8,7 +8,7 @@ const VERSION:u32=1;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Landmark{kind:Kind,position:Point}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-struct SavedDrone{id:usize,initial:Point,patterns:Vec<Patrol>,#[serde(default)] attempt:Vec<Sample>,#[serde(default)] coverage:crate::route::Coverage}
+struct SavedDrone{id:usize,initial:Point,#[serde(default)] initial_heading:Option<Point>,patterns:Vec<Patrol>,#[serde(default)] attempt:Vec<Sample>,#[serde(default)] coverage:crate::route::Coverage}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Entry{
     width:i32,height:i32,scale:f32,landmarks:Vec<Landmark>,drones:Vec<SavedDrone>,
@@ -37,7 +37,7 @@ fn valid_entry(e:&Entry)->bool{
 fn signature(level:&Level,w:i32,h:i32,s:f32)->Entry{
     Entry{width:w,height:h,scale:s,
         landmarks:level.statics.iter().map(|o|Landmark{kind:o.kind,position:o.position}).collect(),
-        drones:level.drones.iter().map(|d|SavedDrone{id:d.id,initial:d.initial,patterns:d.patrol.patterns.clone(),attempt:d.attempts.best.clone(),coverage:d.patrol.coverage.clone()}).collect()}
+        drones:level.drones.iter().map(|d|SavedDrone{id:d.id,initial:d.initial,initial_heading:d.initial_heading,patterns:d.patrol.patterns.clone(),attempt:d.attempts.best.clone(),coverage:d.patrol.coverage.clone()}).collect()}
 }
 fn matches(a:&Entry,b:&Entry)->bool{
     if a.width!=b.width||a.height!=b.height||(a.scale-b.scale).abs()>0.02
@@ -52,7 +52,10 @@ fn matches(a:&Entry,b:&Entry)->bool{
             .min_by(|a,b|a.1.total_cmp(&b.1))else{return false;};
         used[j]=true;
     }
-    true
+    let scale=a.scale;
+    let a:Vec<_>=a.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
+    let b:Vec<_>=b.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
+    crate::bootstrap::match_formation(&a,&b,scale,25.).is_some()
 }
 impl Cache{
     pub fn load(path:&Path)->io::Result<Self>{
@@ -80,13 +83,27 @@ impl Cache{
         let mut candidates=self.entries.iter().filter(|e|matches(e,&sig));
         let Some(e)=candidates.next()else{return 0;};
         if candidates.next().is_some(){return 0;}
+        if level.seed_verified{
+            let a:Vec<_>=e.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
+            let b:Vec<_>=level.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
+            let Some(m)=crate::bootstrap::match_formation(&a,&b,s,25.)else{return 0;};
+            if e.drones.iter().any(|d|level.statics.iter().any(|o|o.id==d.id)){return 0;}
+            let mut count=0;
+            for (saved,j) in e.drones.iter().zip(m){
+                let d=&mut level.drones[j];d.id=saved.id;d.initial=saved.initial;d.initial_heading=saved.initial_heading;
+                d.patrol.patterns=saved.patterns.clone();d.attempts.best=saved.attempt.clone();d.patrol.coverage=saved.coverage.clone();
+                if d.patrol.coverage.edges.is_empty(){d.patrol.coverage.add_recording(&d.attempts.best,s);}
+                if !d.patrol.patterns.is_empty()||!d.attempts.best.is_empty()||!d.patrol.coverage.edges.is_empty(){count+=1;}
+            }
+            return count;
+        }
         let mut drones=Vec::new();
         for saved in &e.drones{
             // Static IDs are assigned first; avoid collisions if the stored
             // file was edited or a different detector version is used.
             if level.statics.iter().any(|o|o.id==saved.id){return 0;}
             let mut d=Drone::new(saved.id,saved.initial);
-            d.visible=false;d.patrol.patterns=saved.patterns.clone();d.attempts.best=saved.attempt.clone();d.patrol.coverage=saved.coverage.clone();
+            d.initial_heading=saved.initial_heading;d.visible=false;d.patrol.patterns=saved.patterns.clone();d.attempts.best=saved.attempt.clone();d.patrol.coverage=saved.coverage.clone();
             if d.patrol.coverage.edges.is_empty(){d.patrol.coverage.add_recording(&d.attempts.best,s);}
             drones.push(d);
         }

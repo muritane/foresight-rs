@@ -24,7 +24,7 @@ pub struct StaticObject {
 }
 #[derive(Clone,Debug)]
 pub struct Drone {
-    pub id:usize,pub position:Point,pub initial:Point,pub velocity:Point,
+    pub id:usize,pub position:Point,pub initial:Point,pub initial_heading:Option<Point>,pub velocity:Point,
     pub visible:bool,pub samples:VecDeque<(f64,Point)>,
     pub last_seen:Option<f64>,pub occluded:bool,pub association_velocity:Point,
     pub heading:Option<Point>,
@@ -36,7 +36,7 @@ pub struct Drone {
     pub attempts:AttemptMemory,
 }
 impl Drone {
-    pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
+    pub(crate) fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,initial_heading:None,velocity:Point::default(),
         visible:true,samples:VecDeque::new(),last_seen:None,occluded:false,association_velocity:Point::default(),heading:None,orientation:HeadingState::default(),dot_position:None,dot_only:false,sprite_scale:None,association_hypothesis:None,observed_min:p,observed_max:p,patrol:Learner::default(),attempts:AttemptMemory::default()}}
     fn stop(&mut self){self.velocity=Point::default();self.association_velocity=Point::default();self.samples.clear();self.patrol.suspend();self.last_seen=None;self.occluded=false;self.association_hypothesis=None;self.orientation=HeadingState::default();self.heading=None;self.dot_position=None;self.dot_only=false;self.sprite_scale=None;}
     fn observe(&mut self,p:Point,heading:Option<Point>,dot_position:Option<Point>,now:f64,s:f32,running:bool){
@@ -126,12 +126,13 @@ pub struct Level {
     pub ninja:Option<Point>,pub spawn:Option<Point>,
     previous_counts:Option<[usize;5]>,stable:u8,absent_dialog:u8,
     last_time:Option<f64>,pub locked:bool,pub raw_drone_count:usize,
+    pub seed_verified:bool,pub restart_count:u64,
     pub world_moving:bool, last_world_motion:Option<f64>, previous_drone_centers:Vec<Point>,
     attempt_start:Option<f64>,attempt_scale:f32,
 }
 impl Default for Level {
     fn default()->Self{Self{epoch:1,phase:Phase::Calibrating,statics:vec![],drones:vec![],
-        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0,world_moving:false,last_world_motion:None,previous_drone_centers:vec![],attempt_start:None,attempt_scale:1.}}
+        ninja:None,spawn:None,previous_counts:None,stable:0,absent_dialog:0,last_time:None,locked:false,raw_drone_count:0,seed_verified:false,restart_count:0,world_moving:false,last_world_motion:None,previous_drone_centers:vec![],attempt_start:None,attempt_scale:1.}}
 }
 fn points(ds:&[Detection])->Vec<Point>{
     let mut p:Vec<_>=ds.iter().map(ninja::center).collect();
@@ -148,6 +149,53 @@ impl Level {
         self.world_moving=false;self.last_world_motion=None;self.previous_drone_centers.clear();
         for d in &mut self.drones{d.stop();d.visible=false;}
     }
+    /// Commit only a verified first post-restart formation. Preserve learned
+    /// routes on later resets and never use the death-frame coordinates.
+    pub fn seed_opening(&mut self,scene:&Scene,now:f64,s:f32,reuse:bool)->bool{
+        let f=crate::bootstrap::formation(scene);
+        let mut ordered:Vec<usize>=(0..f.len()).collect();
+        ordered.sort_by(|&a,&b|f[a].0.y.total_cmp(&f[b].0.y).then(f[a].0.x.total_cmp(&f[b].0.x)));
+        if reuse{
+            // The same static level and full initial formation must agree.
+            for (kind,ds) in [(Kind::Gold,&scene.gold),(Kind::Mine,&scene.mines),
+                (Kind::Door,&scene.doors),(Kind::Switch,&scene.switches)]{
+                let a:Vec<_>=self.statics.iter().filter(|o|o.kind==kind).map(|o|(o.position,None)).collect();
+                let b:Vec<_>=points(ds).into_iter().map(|p|(p,None)).collect();
+                if crate::bootstrap::match_formation(&a,&b,s,8.).is_none(){return false;}
+            }
+            let anchors:Vec<_>=self.drones.iter().map(|d|(d.initial,d.initial_heading)).collect();
+            let Some(matched)=crate::bootstrap::match_formation(&anchors,&f,s,25.)else{return false;};
+            ordered=matched;
+        }else{
+            self.statics.clear();self.drones.clear();
+            let mut id=1;
+            for (kind,ds) in [(Kind::Gold,&scene.gold),(Kind::Mine,&scene.mines),
+                (Kind::Door,&scene.doors),(Kind::Switch,&scene.switches)]{
+                for p in points(ds){self.statics.push(StaticObject{id,kind,position:p,collected:false,missing:0});id+=1;}
+            }
+            for &j in &ordered{
+                let mut d=Drone::new(id,f[j].0);d.initial_heading=f[j].1;
+                self.drones.push(d);id+=1;
+            }
+        }
+        if self.attempt_start.take().is_some(){for d in &mut self.drones{d.attempts.finish(s);}}
+        self.phase=Phase::Running;self.locked=true;self.seed_verified=true;
+        self.restart_count+=1;self.last_time=Some(now);self.absent_dialog=3;
+        self.attempt_start=Some(now);self.attempt_scale=s;
+        self.previous_drone_centers=f.iter().map(|x|x.0).collect();
+        self.last_world_motion=None;self.world_moving=false;
+        self.ninja=if scene.ninja_candidates.len()==1{Some(scene.ninja_candidates[0])}else{None};
+        if self.ninja.is_some(){self.spawn=self.ninja;}
+        for o in &mut self.statics{o.collected=false;o.missing=0;}
+        for (d,j) in self.drones.iter_mut().zip(ordered){
+            d.stop();d.attempts.begin();d.position=f[j].0;
+            d.observe(f[j].0,f[j].1,scene.drone_dots.get(j).copied().flatten(),now,s,true);
+            d.sprite_scale=scene.drone_sprites.get(j).map(|v|v.scale);
+            d.attempts.record(0.,f[j].0);
+        }
+        true
+    }
+    pub fn attempt_elapsed(&self,now:f64)->Option<f64>{self.attempt_start.map(|t|(now-t).max(0.))}
     pub fn seed_ninja(&mut self,p:Point){self.ninja=Some(p);}
     pub fn update(&mut self,scene:&Scene,now:f64,s:f32){
         if !now.is_finite(){return;}

@@ -2,6 +2,14 @@
 
 Rust visual perception, motion prediction and navigation assistance, with a game-specific profile for the classic Flash version of N: The Way of the Ninja.
 
+## v0.11.0 — orientation-first association and hidden-unit hypotheses
+
+The dark dot is now a tracked visual feature with its own image coordinates and facing state. For horizontal drones, left/right → downward-facing → opposite lateral facing is modeled as a turn; a downward dot does not imply downward translation or change the horizontal corridor. Substantial measured vertical translation can invalidate the corridor. The association cost prioritizes heading/turn state and nearby motion, with no learned patrol or periodic phase used for live identity matching. At restart, the recorded opening anchor is still used.
+
+Isolated horizontal rows use an order-constrained dynamic program over all drones and observations together. It permits missing detections and rejects near-tied matches; it cannot assign a later drone to an earlier position by crossing another assigned drone. Other geometry uses the global one-to-one matcher. A shared blob near multiple known drones is excluded from measured position history. If its visible dot has one clearly compatible identity, only that drone's orientation is updated; remaining identities are retained as occluded with independent estimated movement, not fabricated observations. Unresolved dots are not assigned. The dot does not uniquely identify visually identical drones, and oversized/fully merged sprites without a reliable body/dot detection remain unresolved. The assumed downward turn sequence and non-passing corridor model are based on the user's observations, not verified Flash code.
+
+White dot rings/arrows show measured dot position and heading, TURN labels show the intermediate pose, gray arrows/labels show hidden hypotheses, and the HUD counts dot-only updates. Previous cached routes may contain identity swaps: v0.11 uses foresight-patrols-v5.json, preserving older cache files. Post-death learning remains enabled when the world moves.
+
 ## v0.10.0 — drone heading and independent post-death learning
 
 The centered death dialog no longer calls stop on drones. Player state and drone-world movement are independent. Drones are tracked while their observed centers continue moving even after death. In a genuinely still world, duplicate time samples are suppressed after a short grace period. A new attempt or lost capture still breaks timing continuity. The opening is checkpointed at death and continues extending during visible post-death movement until a restart or capture interruption. T while waiting is restart preview; Shift+T captures a live timeline including moving drones behind the death dialog.

@@ -64,3 +64,50 @@ pub fn assign(cost:&[Vec<f64>],miss:f64,margin:f64)->Vec<Option<usize>>{
         assert_eq!(assign(&[vec![],vec![]],10.,1.),vec![None,None]);
     }
 }
+
+/// Ordered corridor assignment: dynamic programming over ordered track rows
+/// and ordered detections. Both can be absent, but no pair can cross.
+/// The alternative solve removes one chosen edge to detect ambiguity.
+pub fn ordered_assign(cost:&[Vec<f64>],miss:f64,margin:f64)->Vec<Option<usize>>{
+    if cost.is_empty(){return vec![];}
+    let n=cost.len();let m=cost[0].len();
+    if !miss.is_finite()||miss<=0.||cost.iter().any(|r|r.len()!=m){return vec![None;n];}
+    fn solve(c:&[Vec<f64>],miss:f64,forbid:Option<(usize,usize)>)->(f64,Vec<Option<usize>>){
+        let n=c.len();let m=c[0].len();let width=m+1;
+        let mut dp=vec![f64::INFINITY;(n+1)*width];let mut prev=vec![0u8;dp.len()];dp[0]=0.;
+        for i in 0..=n{for j in 0..=m{
+            let k=i*width+j;let v=dp[k];
+            if !v.is_finite(){continue;}
+            if i<n{let next=k+width;if v+miss<dp[next]{dp[next]=v+miss;prev[next]=1;}}
+            if j<m{let next=k+1;if v<dp[next]{dp[next]=v;prev[next]=2;}}
+            if i<n&&j<m&&forbid!=Some((i,j))&&c[i][j].is_finite()&&c[i][j]>=0.&&c[i][j]<miss{
+                let next=k+width+1;
+                if v+c[i][j]<dp[next]{dp[next]=v+c[i][j];prev[next]=3;}
+            }
+        }}
+        let total=dp[n*width+m];let mut result=vec![None;n];let(mut i,mut j)=(n,m);
+        while i>0||j>0{match prev[i*width+j]{
+            1=>i-=1,2=>j-=1,3=>{i-=1;j-=1;result[i]=Some(j);},_=>break,
+        }}
+        (total,result)
+    }
+    let(total,best)=solve(cost,miss,None);
+    best.into_iter().enumerate().map(|(i,j)|{
+        let j=j?;
+        if margin>0.&&solve(cost,miss,Some((i,j))).0-total<=margin{None}else{Some(j)}
+    }).collect()
+}
+#[cfg(test)]mod ordered_tests{
+    use super::*;
+    #[test]fn prevents_crossing_even_when_cheaper(){
+        assert_eq!(ordered_assign(&[vec![10.,1.],vec![1.,10.]],100.,2.),vec![Some(0),Some(1)]);
+    }
+    #[test]fn permits_elimination_without_guessing(){
+        assert_eq!(ordered_assign(&[vec![0.],vec![30.]],100.,4.),vec![Some(0),None]);
+        assert_eq!(ordered_assign(&[vec![0.],vec![0.]],100.,4.),vec![None,None]);
+    }
+    #[test]fn eight_units_keep_order(){
+        let c:Vec<Vec<f64>>=(0..8).map(|i|(0..8).map(|j|if j==7-i{0.}else{10.}).collect()).collect();
+        assert_eq!(ordered_assign(&c,100.,2.),(0..8).map(Some).collect::<Vec<_>>());
+    }
+}

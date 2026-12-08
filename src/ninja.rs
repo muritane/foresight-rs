@@ -32,6 +32,7 @@ pub struct Scene {
     pub drones:Vec<Detection>,pub gold:Vec<Detection>,pub mines:Vec<Detection>,
     /// Parallel to drones; None means the internal dot was ambiguous.
     pub drone_headings:Vec<Option<Point>>,
+    pub drone_dots:Vec<Option<Point>>,
     pub doors:Vec<Detection>,pub switches:Vec<Detection>,
     pub ninja_candidates:Vec<Point>,pub dialog:Option<Bounds>,
 }
@@ -104,7 +105,7 @@ fn switch_interior(d:&Detection,w:usize,rgb:&[u8])->bool{
 /// Detect an isolated dark round component inside the cyan body. The outer
 /// octagonal outline is deliberately excluded. Normalize and snap near-axis
 /// headings to avoid a one-pixel vertical bias in horizontal sprites.
-pub fn dot_heading(body:&Detection,dark_components:&[Detection])->Option<Point>{
+pub fn dot_observation(body:&Detection,dark_components:&[Detection])->Option<(Point,Point)>{
     let p=center(body);let (w,h)=size(body);let span=w.min(h);
     let mut candidates=dark_components.iter().filter_map(|d|{
         if d.min.0<=body.min.0||d.min.1<=body.min.1||d.max.0>=body.max.0||d.max.1>=body.max.1{return None;}
@@ -115,11 +116,12 @@ pub fn dot_heading(body:&Detection,dark_components:&[Detection])->Option<Point>{
         let dir=if x.abs()>2.5*y.abs(){Point::new(x.signum(),0.)}
             else if y.abs()>2.5*x.abs(){Point::new(0.,y.signum())}
             else{Point::new(x/len,y/len)};
-        Some(dir)
+        Some((q,dir))
     });
     let dir=candidates.next()?;
     if candidates.next().is_some(){None}else{Some(dir)}
 }
+pub fn dot_heading(body:&Detection,dark_components:&[Detection])->Option<Point>{dot_observation(body,dark_components).map(|(_,h)|h)}
 pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
     if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len())
         ||!scale.is_finite()||scale<=0. {return Scene::default();}
@@ -133,7 +135,9 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
         .filter(|d|usable(d)&&sized(d,s,7.,17.,0.62)).collect();
     let darks=components([45,45,45],45);
     let dots=components([0,0,0],60);
-    let drone_headings=drones.iter().map(|d|dot_heading(d,&dots)).collect();
+    let features:Vec<_>=drones.iter().map(|d|dot_observation(d,&dots)).collect();
+    let drone_headings=features.iter().map(|f|f.map(|(_,h)|h)).collect();
+    let drone_dots=features.iter().map(|f|f.map(|(p,_)|p)).collect();
     let mines=components([10,10,10],20).into_iter()
         .filter(|d|usable(d)&&sized(d,s,5.,12.,0.45)&&red_near(center(d),w,h,rgb,s)
             && !drones.iter().any(|a|center(a).distance(center(d))<25.*s)).collect();
@@ -160,7 +164,7 @@ pub fn detect(w:usize,h:usize,rgb:&[u8],scale:f32)->Scene {
             ||switches.iter().any(|x|center(x).distance(p)<18.*s){continue;}
         ninja_candidates.push(p);
     }
-    Scene{drones,drone_headings,gold,mines,doors,switches,ninja_candidates,dialog:modal}
+    Scene{drones,drone_headings,drone_dots,gold,mines,doors,switches,ninja_candidates,dialog:modal}
 }
 pub fn nearest_gold(scene:&Scene,from:Point,within:f32)->Option<Point>{
     scene.gold.iter().map(center).filter(|p|p.distance(from)<=within)
@@ -176,6 +180,8 @@ mod tests{
         assert_eq!(dot_heading(&body,&[dot(18)]),Some(Point::new(1.,0.)));
         assert_eq!(dot_heading(&body,&[dot(2)]),Some(Point::new(-1.,0.)));
         assert!(dot_heading(&body,&[dot(2),dot(18)]).is_none());
+        let down=Detection{center:Point::new(13.5,22.),area:44,min:(10,19),max:(17,25)};
+        assert_eq!(dot_heading(&body,&[down]),Some(Point::new(0.,1.)));
     }
     #[test] fn strict_shapes_and_dialog(){
         let(w,h)=(500,250);let mut rgb=vec![203u8;w*h*3];

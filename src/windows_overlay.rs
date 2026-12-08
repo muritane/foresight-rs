@@ -352,7 +352,7 @@ fn draw_reconstruction(dc:HDC,session:&foresight_rs::timeline::Session,scale:f32
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.10 | focus Flash Player, then wait for calibration.");
+    println!("Foresight N v0.11 | focus Flash Player, then wait for calibration.");
     println!("T timeline | O opportunity grid | P location probe | G graph | F1 terrain | F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
     let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2,VK_F1,0x54,0x47,0xDB,0xDD,VK_HOME,0x4F,0x50];
     let mut old_keys=[false;20];
@@ -379,7 +379,7 @@ pub fn run()->Result<(),String>{
     let mut session_terrain:Option<foresight_rs::terrain::Terrain>=None;
     let mut graph=foresight_rs::spatial_graph::PatrolGraph::new(12.);
     let mut graph_update=f64::NEG_INFINITY;
-    let cache_path=std::path::Path::new("foresight-patrols-v4.json");
+    let cache_path=std::path::Path::new("foresight-patrols-v5.json");
     let (mut cache,cache_writable)=match foresight_rs::patrol_store::Cache::load(cache_path){
         Ok(c)=>(c,true),Err(e)=>{eprintln!("Patrol cache unavailable: {e}; disk writes disabled.");(foresight_rs::patrol_store::Cache::default(),false)}
     };
@@ -605,7 +605,9 @@ pub fn run()->Result<(),String>{
                 if d.occluded&&(level.phase==Phase::Running||level.world_moving){
                     let p=d.association_position(now);
                     ring(dc,p,(spec.drone_body*scale).max(4.),0x00a0a0a0,1);
-                    labels.push((d.id,p,format!("D{} overlap?",d.id),0x00a0a0a0));
+                    labels.push((d.id,p,format!("D{} {}",d.id,if d.dot_only{"dot only"}else{"hidden?"}),0x00a0a0a0));
+                    if d.dot_only{if let Some(q)=d.dot_position{ring(dc,q,5.,WHITE,2);}}
+                    if let Some(h)=d.orientation.expected(){let b=Point::new(p.x+h.x*20.*scale,p.y+h.y*20.*scale);arrow(dc,p,b,0x00a0a0a0);}
                 }
                 continue;
             }
@@ -617,7 +619,8 @@ pub fn run()->Result<(),String>{
                 let b=Point::new(p.x+h.x*25.*scale,p.y+h.y*25.*scale);
                 arrow(dc,a,b,WHITE);
             }
-            let status=if let Some(loop_model)=d.patrol.active_pattern(){
+            if let Some(q)=d.dot_position{ring(dc,q,4.,WHITE,1);}
+            let status=if d.orientation.turning{format!("D{} / TURN",d.id)}else if let Some(loop_model)=d.patrol.active_pattern(){
                 format!("D{} / {:.1}s",d.id,loop_model.period)
             }else if !d.patrol.patterns.is_empty(){format!("D{} / syncing",d.id)}
             else{format!("D{} / learning {:.1}s",d.id,d.patrol.observed_seconds())};
@@ -662,13 +665,14 @@ pub fn run()->Result<(),String>{
         let matched=level.drones.iter().filter(|d|d.visible).count();
         label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} fixed / {} blobs / {} matched / {} coasting / {} unknown / learned {} / mines {}",
             level.epoch,level.phase.name(),remaining,total,level.drones.len(),level.raw_drone_count,matched,level.drones.iter().filter(|d|d.occluded).count(),level.drones.iter().filter(|d|!d.visible&&!d.occluded).count(),learned,level.count(Kind::Mine)),WHITE);
-        label(dc,12,31,"F1 terrain | F2 patrol traces | white arrow = observed dot heading | gray = overlap",WHITE);
+        label(dc,12,31,"F1 terrain | F2 traces | white = measured dot / facing | TURN = down pose | gray = hidden",WHITE);
         label(dc,12,50,"T restart preview | Shift+T live timeline | G graph | F11 recalibrate",WHITE);
         if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         let directed=level.drones.iter().filter(|d|d.visible&&d.heading.is_some()).count();
+        let dot_only=level.drones.iter().filter(|d|d.dot_only).count();
         let samples:usize=level.drones.iter().map(|d|d.patrol.sample_count()).sum();
-        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,samples),WHITE);
+        label(dc,12,88,&format!("Drone world: {} | dot headings {}/{} | dot-only {} | {} learning samples",if level.world_moving{"MOVING"}else{"STILL / uncertain"},directed,matched,dot_only,samples),WHITE);
         timeline_bar(dc,w,h,None);
         if !active{
             unsafe{SetWindowPos(overlay.0,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}

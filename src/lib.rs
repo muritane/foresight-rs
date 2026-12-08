@@ -30,3 +30,5 @@ pub mod encounter;
 
 pub mod attempt;
 pub mod opportunity;
+
+pub mod heading;

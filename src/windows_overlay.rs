@@ -214,12 +214,13 @@ fn draw_box(dc:HDC,p:Point,w:f32,h:f32,color:u32){
 pub fn run()->Result<(),String>{
     unsafe{SetProcessDPIAware();}
     let overlay=Overlay::new()?;
-    println!("Foresight N v0.3 | focus Flash Player, then wait for calibration.");
-    println!("F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
-    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58];
-    let mut old_keys=[false;11];
+    println!("Foresight N v0.4 | focus Flash Player, then wait for calibration.");
+    println!("F2 patrol display | F11 reset level | F3 save clean frame | F4 switch capture | F7 seed ninja | F8 select object | X guide | F9 hide | F10 attach | F12 exit");
+    let keys=[VK_F3,VK_F4,VK_F5,VK_F6,VK_F7,VK_F8,VK_F9,VK_F10,VK_F11,VK_F12,0x58,VK_F2];
+    let mut old_keys=[false;12];
     let mut target:HWND=null_mut();
     let mut active=false;let mut enabled=true;let mut guide=false;
+    let mut patrol_display=2u8; // 0 off, 1 learned only, 2 observed + learned
     let mut desktop_capture=false;
     let mut scale_adjust=1.0f32;
     let mut selected:Option<usize>=None;
@@ -239,7 +240,7 @@ pub fn run()->Result<(),String>{
             }
         }
         let current=keys.map(|k|unsafe{GetAsyncKeyState(k)<0});
-        let pressed=std::array::from_fn::<bool,11,_>(|i|current[i]&&!old_keys[i]);
+        let pressed=std::array::from_fn::<bool,12,_>(|i|current[i]&&!old_keys[i]);
         old_keys=current;
         let foreground=unsafe{GetForegroundWindow()};
         if pressed[9]{return Ok(());}
@@ -257,6 +258,7 @@ pub fn run()->Result<(),String>{
         }
         if pressed[6]{enabled=!enabled;}
         if pressed[10]{guide=!guide;}
+        if pressed[11]{patrol_display=(patrol_display+1)%3;}
         if pressed[1]{desktop_capture=!desktop_capture;level.suspend();}
         if pressed[2]||pressed[3]||pressed[8]{
             if pressed[2]{scale_adjust=(scale_adjust/1.15).max(0.25);}
@@ -342,17 +344,44 @@ pub fn run()->Result<(),String>{
                 }
             }
         }
+        // Draw learned paths behind the current objects. Timed samples drive
+        // prediction; simplified polylines are only a visual representation.
+        if patrol_display>0{
+            for d in &level.drones{
+                for (i,p) in d.patrol.patterns.iter().enumerate(){
+                    let color=if d.patrol.active_index()==Some(i){0x0076df46}else{0x00a5a58a};
+                    for pair in p.polyline.windows(2){line(dc,pair[0],pair[1],color,2);}
+                }
+                if patrol_display==2&&d.patrol.active_index().is_none(){
+                    for pair in d.patrol.observed_polyline().windows(2){
+                        line(dc,pair[0],pair[1],0x00d4b68a,1);
+                    }
+                }
+            }
+        }
         for d in &level.drones{
             if !d.visible{continue;}
             let p=d.position;
             ring(dc,p,(spec.drone_body*scale).max(4.),CYAN,1);
             ring(dc,p,(spec.drone_clearance*scale).max(7.),RED,1);
-            label(dc,p.x as i32+8,p.y as i32-25,&format!("D{}",d.id),CYAN);
+            let status=if let Some(loop_model)=d.patrol.active_pattern(){
+                format!("D{} / {:.1}s",d.id,loop_model.period)
+            }else if !d.patrol.patterns.is_empty(){format!("D{} / syncing",d.id)}
+            else{format!("D{} / learning",d.id)};
+            label(dc,p.x as i32+8,p.y as i32-25,&status,CYAN);
             if level.phase==Phase::Running{
-                if let Some(b)=d.predicted(0.25){
-                    if b.finite(){
-                        let b=Point::new(b.x.clamp(0.,(w-1) as f32),b.y.clamp(0.,(h-1) as f32));
-                        arrow(dc,p,b,ORANGE);
+                let future=d.patrol.future_polyline(now,0.8,16);
+                if future.len()>1{
+                    for pair in future.windows(2){line(dc,pair[0],pair[1],ORANGE,3);}
+                    let b=*future.last().unwrap();
+                    ring(dc,b,(spec.drone_body*scale).max(4.),ORANGE,1);
+                }else if d.patrol.patterns.is_empty(){
+                    // A short linear hint only while no periodic model exists.
+                    if let Some(b)=d.predicted(0.25){
+                        if b.finite(){
+                            let b=Point::new(b.x.clamp(0.,(w-1) as f32),b.y.clamp(0.,(h-1) as f32));
+                            arrow(dc,p,b,ORANGE);
+                        }
                     }
                 }
             }
@@ -372,11 +401,12 @@ pub fn run()->Result<(),String>{
         }
         let remaining=level.count(Kind::Gold);
         let total=level.statics.iter().filter(|o|o.kind==Kind::Gold).count();
+        let learned=level.drones.iter().filter(|d|!d.patrol.patterns.is_empty()).count();
         let mode=if desktop_capture{"hidden capture"}else{"PrintWindow"};
-        label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} / mines {} / {} / scale {:.2}",
-            level.epoch,level.phase.name(),remaining,total,level.drones.len(),level.count(Kind::Mine),mode,scale),WHITE);
-        label(dc,12,31,"Cyan = body | red = clearance (not hitbox) | orange = observed motion",WHITE);
-        label(dc,12,50,"F11 recalibrate | F3 clean frame | F4 capture | F7 seed ninja | F8 target | X guide",WHITE);
+        label(dc,12,12,&format!("N / level {} / {} / gold {}/{} / drones {} / learned {} / mines {} / {} / scale {:.2}",
+            level.epoch,level.phase.name(),remaining,total,level.drones.len(),learned,level.count(Kind::Mine),mode,scale),WHITE);
+        label(dc,12,31,"Cyan body | red clearance | green confirmed loop | gray retained | orange forecast",WHITE);
+        label(dc,12,50,"F2 patrol display | F11 reset | F3 capture | F4 mode | F7 ninja | F8 target | X guide",WHITE);
         if !level.locked{label(dc,12,69,"Waiting for 3 consistent frames. Use F11 at a fresh level.",WHITE);}
         else if level.ninja.is_none()&&level.phase==Phase::Running{label(dc,12,69,"Ninja not confidently recognized: guide origin unavailable.",WHITE);}
         if !active{

@@ -2,6 +2,7 @@
 //! to a calibration epoch, not internal Flash object identifiers.
 use crate::{Point,ninja::{self,Scene},vision::Detection};
 use std::collections::VecDeque;
+use crate::patrol::Learner;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase { Calibrating, Waiting, Running, Unknown }
@@ -22,16 +23,18 @@ pub struct Drone {
     pub id:usize,pub position:Point,pub initial:Point,pub velocity:Point,
     pub visible:bool,pub samples:VecDeque<(f64,Point)>,
     pub observed_min:Point,pub observed_max:Point,
+    pub patrol:Learner,
 }
 impl Drone {
     fn new(id:usize,p:Point)->Self{Self{id,position:p,initial:p,velocity:Point::default(),
-        visible:true,samples:VecDeque::new(),observed_min:p,observed_max:p}}
-    fn stop(&mut self){self.velocity=Point::default();self.samples.clear();}
+        visible:true,samples:VecDeque::new(),observed_min:p,observed_max:p,patrol:Learner::default()}}
+    fn stop(&mut self){self.velocity=Point::default();self.samples.clear();self.patrol.suspend();}
     fn observe(&mut self,p:Point,now:f64,s:f32,running:bool){
         self.visible=true;
         // Center is the bounding box midpoint, not color centroid (eye motion).
         if self.position.distance(p)>1.25*s { self.position=p; }
         if !running {self.stop();return;}
+        self.patrol.observe(self.position,now,s);
         self.observed_min.x=self.observed_min.x.min(p.x);
         self.observed_min.y=self.observed_min.y.min(p.y);
         self.observed_max.x=self.observed_max.x.max(p.x);
